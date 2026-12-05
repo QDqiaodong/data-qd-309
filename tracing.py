@@ -11,6 +11,8 @@ The module has three parts:
   minimum-cost investigation group that is guaranteed to catch a leg over the
   threshold under every jointly feasible clock alignment.
 """
+import functools
+import json
 import re
 import secrets
 import sqlite3
@@ -823,3 +825,557 @@ def diagnose(observations, legs, *, threshold, budget):
                 'selected': min_group, 'cost': min_cost, 'alignment': None}
     return {'state': 'over_budget', 'bounds': bounds,
             'selected': (), 'cost': min_cost, 'alignment': None}
+
+
+# ---------------------------------------------------------------------------
+# Incident evidence selection and cross-trace recurrence
+# ---------------------------------------------------------------------------
+
+#: Service names in evidence rows are 1-64 ASCII letters/digits/_-.
+SERVICE_RE = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
+TRACE_RE = re.compile(r'[0-9a-f]{32}\Z')
+SPAN_RE = re.compile(r'[0-9a-f]{16}\Z')
+
+MAX_SOURCES = 8
+MAX_TARGETS = 10
+MAX_SOURCE_ROWS = 4096
+MAX_MERGED_SPANS = 4096
+MAX_EVIDENCE_BUDGET = 1048576
+
+MAX_PATTERN_ROWS = 64
+MAX_PATTERN_ROOTS = 8
+
+
+def _row_size(span, parent, service, status):
+    """Byte size of one evidence line in the prescribed serialization."""
+    return len(json.dumps([span, parent, service, status],
+                          ensure_ascii=True, separators=(',', ':')).encode('ascii')
+               + b'\n')
+
+
+def _valid_service(value):
+    return isinstance(value, str) and SERVICE_RE.fullmatch(value) is not None
+
+
+def _merge_trace_sources(trace, sources):
+    """Read and merge ``sources`` for one trace.
+
+    Returns ``(spans, conflict)`` where ``spans`` maps span id to
+    ``(parent, service, status)`` and ``conflict`` is ``True`` when the
+    sources disagree about one span or the merged parent graph has a cycle.
+    Raises :class:`ValueError` for malformed arguments or row values.
+    """
+    if not isinstance(trace, str) or TRACE_RE.fullmatch(trace) is None:
+        raise ValueError('invalid trace id')
+    if not isinstance(sources, (list, tuple)) or not 1 <= len(sources) <= MAX_SOURCES:
+        raise ValueError('sources must contain 1-8 Recorder instances')
+    for source in sources:
+        if not isinstance(source, Recorder):
+            raise ValueError('sources must contain Recorder instances')
+
+    spans = {}
+    for source in sources:
+        rows = source.trace(trace)
+        if len(rows) > MAX_SOURCE_ROWS:
+            raise ValueError('a source contains more than 4096 rows for the trace')
+        seen = set()
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 4:
+                raise ValueError('each source row must have four fields')
+            span, parent, service, status = row
+            if not isinstance(span, str) or SPAN_RE.fullmatch(span) is None:
+                raise ValueError('invalid span id in source row')
+            if parent is not None and (not isinstance(parent, str)
+                                       or SPAN_RE.fullmatch(parent) is None):
+                raise ValueError('invalid parent id in source row')
+            if not _valid_service(service):
+                raise ValueError('invalid service name in source row')
+            if isinstance(status, bool) or not isinstance(status, int) \
+                    or not 100 <= status <= 599:
+                raise ValueError('http status in source row must be an integer 100..599')
+            if span in seen:
+                raise ValueError('a source lists the same span in more than one row')
+            seen.add(span)
+            content = (parent, service, status)
+            if span in spans and spans[span] != content:
+                return None, True
+            spans[span] = content
+
+    if len(spans) > MAX_MERGED_SPANS:
+        raise ValueError('merged sources contain more than 4096 distinct spans')
+
+    # Cycle detection over the merged parent edges (iterative; up to 4096
+    # nodes may form a single chain).
+    done = set()
+    for start in spans:
+        if start in done:
+            continue
+        path = []
+        seen = set()
+        node = start
+        while node is not None and node in spans and node not in done:
+            if node in seen:
+                return None, True
+            seen.add(node)
+            path.append(node)
+            node = spans[node][0]
+        done.update(path)
+    return spans, False
+
+
+def _usable_forest(spans):
+    """Keep only spans whose whole ancestor chain is present (no missing parent).
+
+    Returns ``(usable, children)`` where ``usable`` is a set of span ids and
+    ``children`` maps each usable span to its usable children.
+    """
+    usable = set()
+    memo = {}
+    for start in spans:
+        if start in memo:
+            continue
+        path = []
+        node = start
+        while True:
+            if node is None:
+                result = True
+                break
+            if node not in spans:
+                result = False
+                break
+            if node in memo:
+                result = memo[node]
+                break
+            path.append(node)
+            node = spans[node][0]
+        for member in reversed(path):
+            memo[member] = result
+            if result:
+                usable.add(member)
+
+    children = {span_id: [] for span_id in usable}
+    for span_id in usable:
+        parent = spans[span_id][0]
+        if parent is not None:
+            children[parent].append(span_id)
+    return usable, children
+
+
+def pack_trace(trace, sources, targets, *, budget_bytes):
+    """Select the minimum-size ancestor-closed evidence pack for ``targets``.
+
+    See the module README for the full contract.  Returns a dict with
+    ``state`` (``ready`` / ``over_budget`` / ``unavailable`` /
+    ``source_conflict``), ``size`` and ``rows``.
+    """
+    if not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= MAX_TARGETS:
+        raise ValueError('targets must contain 1-10 distinct (service, status) pairs')
+    target_set = set()
+    for target in targets:
+        if not isinstance(target, (tuple, list)) or len(target) != 2:
+            raise ValueError('each target must be a (service, status) pair')
+        service, status = target
+        if not _valid_service(service):
+            raise ValueError('invalid service name in target')
+        if isinstance(status, bool) or not isinstance(status, int) \
+                or not 100 <= status <= 599:
+            raise ValueError('target status must be an integer 100..599')
+        pair = (service, status)
+        if pair in target_set:
+            raise ValueError('targets must be distinct')
+        target_set.add(pair)
+    budget_bytes = _plain_int(budget_bytes, 'budget_bytes',
+                              low=0, high=MAX_EVIDENCE_BUDGET)
+
+    spans, conflict = _merge_trace_sources(trace, sources)
+    if conflict:
+        return {'state': 'source_conflict', 'size': None, 'rows': ()}
+
+    usable, children = _usable_forest(spans)
+    target_index = {pair: bit for bit, pair in enumerate(sorted(target_set))}
+    full_mask = (1 << len(target_set)) - 1
+
+    # Every target needs at least one usable row matching it exactly.
+    covered = 0
+    for span_id in usable:
+        _, service, status = spans[span_id]
+        bit = target_index.get((service, status))
+        if bit is not None:
+            covered |= 1 << bit
+    if covered != full_mask:
+        return {'state': 'unavailable', 'size': None, 'rows': ()}
+
+    # Tree DP over every root of the usable forest.  Each node stores the
+    # minimum byte cost of an ancestor-closed selection inside its subtree
+    # covering each target mask, plus the lexicographically smallest span-id
+    # set (bitmask over the global span order) among equal-cost selections.
+    ordered = sorted(usable)
+    order = {span_id: i for i, span_id in enumerate(ordered)}
+    bit_of = {span_id: 1 << order[span_id] for span_id in ordered}
+    weight = {span_id: _row_size(span_id, *spans[span_id]) for span_id in ordered}
+    label_bit = {}
+    for span_id in ordered:
+        _, service, status = spans[span_id]
+        bit = target_index.get((service, status))
+        if bit is not None:
+            label_bit[span_id] = 1 << bit
+
+    # Iterative postorder so deep trees do not rely on recursion limits.
+    roots = sorted((span_id for span_id in ordered
+                    if spans[span_id][0] is None),
+                   key=order.get)
+    postorder = []
+    for root in roots:
+        stack = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                postorder.append(node)
+                continue
+            stack.append((node, True))
+            for child in sorted(children[node], key=order.get, reverse=True):
+                stack.append((child, False))
+
+    def better(cand_cost, cand_chosen, incumbent):
+        """Minimum cost, then lexicographically smallest sorted span tuple.
+
+        For equal-size span sets the smallest id-mask wins; span sets of
+        different sizes are compared by count first (the shorter tuple is a
+        prefix of, hence smaller than, every longer tuple).
+        """
+        if incumbent is None:
+            return True
+        old_cost, old_chosen = incumbent
+        if cand_cost != old_cost:
+            return cand_cost < old_cost
+        if bin(cand_chosen).count('1') != bin(old_chosen).count('1'):
+            return bin(cand_chosen).count('1') < bin(old_chosen).count('1')
+        return cand_chosen < old_chosen
+
+    dp = {}
+    for node in postorder:
+        own = label_bit.get(node, 0)
+        # Inclusion selection: node itself is paid for.  For each child we may
+        # either take nothing from its subtree or one of its inclusion states;
+        # a non-empty child selection is legal only because node is included.
+        included = {own: (weight[node], bit_of[node])}
+        for child in children[node]:
+            # Only genuine inclusion states of the child; mask 0 is the
+            # "take nothing" exclusion state and is handled separately.
+            child_included = {mask: value for mask, value in dp[child].items()
+                              if mask != 0}
+            merged = {}
+            for mask_a, (cost_a, chosen_a) in included.items():
+                # Take nothing from this child.
+                incumbent = merged.get(mask_a)
+                if better(cost_a, chosen_a, incumbent):
+                    merged[mask_a] = (cost_a, chosen_a)
+                # Take an inclusion state from this child.
+                for mask_b, (cost_b, chosen_b) in child_included.items():
+                    mask = mask_a | mask_b
+                    cand_cost = cost_a + cost_b
+                    cand_chosen = chosen_a | chosen_b
+                    incumbent = merged.get(mask)
+                    if better(cand_cost, cand_chosen, incumbent):
+                        merged[mask] = (cand_cost, cand_chosen)
+            included = merged
+        # The only legal exclusion selection for the whole subtree is empty.
+        dp[node] = {0: (0, 0), **included}
+
+    # Combine the independent trees.  Each tree is either skipped entirely or
+    # contributes one of its inclusion states; keeping the exclusion option
+    # separate avoids confusing it with an inclusion state whose target mask
+    # happens to be zero (a tree containing no target-labeled spans).
+    combined = {0: (0, 0)}
+    for root in roots:
+        included_states = {mask: value for mask, value in dp[root].items()
+                           if mask != 0}
+        merged = {}
+        for mask_a, (cost_a, chosen_a) in combined.items():
+            # Skip this tree.
+            incumbent = merged.get(mask_a)
+            if better(cost_a, chosen_a, incumbent):
+                merged[mask_a] = (cost_a, chosen_a)
+            # Take an inclusion state from this tree.
+            for mask_b, (cost_b, chosen_b) in included_states.items():
+                mask = mask_a | mask_b
+                cand_cost = cost_a + cost_b
+                cand_chosen = chosen_a | chosen_b
+                incumbent = merged.get(mask)
+                if better(cand_cost, cand_chosen, incumbent):
+                    merged[mask] = (cand_cost, cand_chosen)
+        combined = merged
+
+    minimum = combined[full_mask]
+    minimum_size, chosen_mask = minimum
+
+    if minimum_size > budget_bytes:
+        return {'state': 'over_budget', 'size': minimum_size, 'rows': ()}
+
+    selected = tuple(span_id for i, span_id in enumerate(ordered)
+                     if chosen_mask & (1 << i))
+    rows = tuple((span_id,) + spans[span_id] for span_id in selected)
+    return {'state': 'ready', 'size': minimum_size, 'rows': rows}
+
+
+def _validate_pattern(pattern, anchor):
+    """Validate a saved evidence forest for recurrence matching."""
+    if not isinstance(pattern, (list, tuple)) or not 1 <= len(pattern) <= MAX_PATTERN_ROWS:
+        raise ValueError('pattern must contain 1-64 rows')
+    nodes = {}
+    seen = set()
+    for row in pattern:
+        if not isinstance(row, (tuple, list)) or len(row) != 4:
+            raise ValueError('each pattern row must have four fields')
+        span, parent, service, status = row
+        if not isinstance(span, str) or SPAN_RE.fullmatch(span) is None:
+            raise ValueError('invalid span id in pattern row')
+        if parent is not None and (not isinstance(parent, str)
+                                   or SPAN_RE.fullmatch(parent) is None):
+            raise ValueError('invalid parent id in pattern row')
+        if not _valid_service(service):
+            raise ValueError('invalid service name in pattern row')
+        if isinstance(status, bool) or not isinstance(status, int) \
+                or not 100 <= status <= 599:
+            raise ValueError('pattern status must be an integer 100..599')
+        if span in seen:
+            raise ValueError('duplicate span id in pattern')
+        seen.add(span)
+        nodes[span] = (parent, service, status)
+
+    for span_id, (parent, _service, _status) in nodes.items():
+        if parent is not None and parent not in nodes:
+            raise ValueError('pattern is not ancestor-closed')
+
+    # Acyclic check and root count (the forest is ancestor-closed already).
+    roots = []
+    done = set()
+    for start in nodes:
+        if start in done:
+            continue
+        path = []
+        seen = set()
+        node = start
+        while node is not None and node not in done:
+            if node in seen:
+                raise ValueError('pattern contains a parent cycle')
+            seen.add(node)
+            path.append(node)
+            node = nodes[node][0]
+        done.update(path)
+    for span_id, (parent, _service, _status) in nodes.items():
+        if parent is None:
+            roots.append(span_id)
+    if len(roots) > MAX_PATTERN_ROOTS:
+        raise ValueError('pattern contains more than 8 roots')
+    if not isinstance(anchor, str) or anchor not in nodes:
+        raise ValueError('anchor must be the id of a pattern span')
+    return nodes, roots
+
+
+def find_recurrence(pattern, anchor, trace, sources):
+    """Locate the ``anchor`` span of a saved evidence pack in a new trace.
+
+    Returns a dict with ``state`` (``located`` / ``ambiguous`` /
+    ``not_repeated`` / ``source_conflict``) and ``candidates``, a sorted tuple
+    of new-trace span ids that can play the anchor inside *some* embedding of
+    the whole pattern.
+    """
+    pattern_nodes, pattern_roots = _validate_pattern(pattern, anchor)
+
+    spans, conflict = _merge_trace_sources(trace, sources)
+    if conflict:
+        return {'state': 'source_conflict', 'candidates': ()}
+
+    usable, children = _usable_forest(spans)
+
+    # Preorder intervals over the new-trace forest let us test ancestor
+    # relationships in O(1): u is an ancestor of v iff lo[u] <= lo[v] <= hi[u].
+    g_roots = sorted((span_id for span_id in usable
+                      if spans[span_id][0] is None))
+    interval = {}
+    counter = 0
+    for root in g_roots:
+        stack = [(root, False)]
+        while stack:
+            node, closing = stack.pop()
+            if closing:
+                _lo, hi = interval[node]
+                interval[node] = (_lo, counter - 1)
+                continue
+            interval[node] = (counter, None)
+            counter += 1
+            for child in sorted(children[node], reverse=True):
+                stack.append((child, False))
+            stack.append((node, True))
+
+    def is_ancestor(ancestor, node):
+        lo_a, hi_a = interval[ancestor]
+        lo_n, _hi_n = interval[node]
+        return lo_a <= lo_n <= hi_a
+
+    # Every g node's full descendant set, computed once via postorder
+    # accumulation over the usable forest.
+    subtree_nodes = {}
+    for root in g_roots:
+        post = []
+        stack = [(root, False)]
+        while stack:
+            node, closing = stack.pop()
+            if closing:
+                post.append(node)
+                continue
+            stack.append((node, True))
+            for child in children[node]:
+                stack.append((child, False))
+        for node in post:
+            members = {node}
+            for child in children[node]:
+                members |= subtree_nodes[child]
+            subtree_nodes[node] = frozenset(members)
+
+    def label(span_id, table):
+        return table[span_id][1], table[span_id][2]
+
+    p_children = {span_id: [] for span_id in pattern_nodes}
+    for span_id, (parent, _s, _st) in pattern_nodes.items():
+        if parent is not None:
+            p_children[parent].append(span_id)
+    for kids in p_children.values():
+        kids.sort()
+
+    def same_label(p_span, g_span):
+        return label(p_span, pattern_nodes) == label(g_span, spans)
+
+    @functools.lru_cache(maxsize=None)
+    def can_embed(p_node, g_node, fixed_key):
+        """Can pattern subtree ``p_node`` inject into g subtree ``g_node``?
+
+        ``fixed_key`` identifies the anchor mapping: fixed pattern nodes on
+        the anchor's ancestor chain must land on their prescribed g nodes.
+        """
+        if not same_label(p_node, g_node):
+            return False
+        fixed_g = fixed_map.get(fixed_key, {})
+        forced = fixed_g.get(p_node)
+        if forced is not None and forced != g_node:
+            return False
+        g_kids = children[g_node]
+        needed = p_children[p_node]
+        if len(g_kids) < len(needed):
+            return False
+        # Bipartite matching between pattern children and g children.
+        match = {}  # g child -> pattern child currently assigned
+
+        def augment(p_child, tried):
+            forced_child = fixed_g.get(p_child)
+            if forced_child is not None:
+                if forced_child not in g_kids or forced_child in tried:
+                    return False
+                g_candidates = (forced_child,)
+            else:
+                g_candidates = g_kids
+            for g_child in g_candidates:
+                if g_child in tried:
+                    continue
+                if not same_label(p_child, g_child):
+                    continue
+                # The subtree must embed before we claim this g child.
+                if not can_embed(p_child, g_child, fixed_key):
+                    continue
+                tried.add(g_child)
+                # Free g child, or one whose current pattern child can be
+                # reassigned to another g child along an augmenting path.
+                if g_child not in match or augment(match[g_child], tried):
+                    match[g_child] = p_child
+                    return True
+            return False
+
+        for p_child in needed:
+            if not augment(p_child, set()):
+                return False
+        return True
+
+    # For every possible anchor landing, the pattern nodes on the anchor's
+    # ancestor chain (anchor included) are pinned to the matching-length g
+    # ancestor chain ending at that landing.
+    anchor_chain = []
+    cursor = anchor
+    while cursor is not None:
+        anchor_chain.append(cursor)
+        cursor = pattern_nodes[cursor][0]
+    anchor_chain.reverse()  # pattern root of the anchor's tree ... anchor
+
+    anchor_label = label(anchor, pattern_nodes)
+    fixed_map = {}
+    anchor_trees = {node for node in anchor_chain}
+    other_roots = [root for root in pattern_roots
+                   if root not in anchor_trees]
+
+    # Feasible g roots for every other pattern tree (independent of anchor).
+    # For each feasible root, record the full set of g nodes the embedding's
+    # subtree occupies, so distinct pattern trees can be checked for disjoint,
+    # non-ancestor-related branches rather than merely distinct root positions.
+    free_root_options = {}
+    for root in other_roots:
+        options = tuple((g_node, subtree_nodes[g_node])
+                        for g_node in usable
+                        if can_embed(root, g_node, -1))
+        if not options:
+            return {'state': 'not_repeated', 'candidates': ()}
+        free_root_options[root] = options
+
+    def placements_conflict(nodes_a, nodes_b):
+        if nodes_a & nodes_b:
+            return True
+        for ga in nodes_a:
+            for gb in nodes_b:
+                if is_ancestor(ga, gb) or is_ancestor(gb, ga):
+                    return True
+        return False
+
+    def place_other_trees(index, occupied_nodes):
+        if index == len(other_roots):
+            return True
+        root = other_roots[index]
+        for _g_root, g_nodes in free_root_options[root]:
+            if any(placements_conflict(g_nodes, taken)
+                   for taken in occupied_nodes):
+                continue
+            occupied_nodes.append(g_nodes)
+            if place_other_trees(index + 1, occupied_nodes):
+                return True
+            occupied_nodes.pop()
+        return False
+
+    candidates = []
+    for g_anchor in sorted(usable):
+        if label(g_anchor, spans) != anchor_label:
+            continue
+        # Build the pinned ancestor chain of equal length.
+        chain = []
+        cursor = g_anchor
+        for _ in range(len(anchor_chain) - 1):
+            cursor = spans[cursor][0]
+            if cursor is None or cursor not in usable:
+                break
+            chain.append(cursor)
+        else:
+            chain.reverse()
+            fixed = {p_node: g_node
+                     for p_node, g_node in zip(anchor_chain[:-1], chain)}
+            fixed[anchor] = g_anchor
+            fixed_key = len(fixed_map)
+            fixed_map[fixed_key] = fixed
+            anchor_tree_root = anchor_chain[0]
+            anchor_g_root = chain[0] if chain else g_anchor
+            if not can_embed(anchor_tree_root, anchor_g_root, fixed_key):
+                continue
+            anchor_nodes = subtree_nodes[anchor_g_root]
+            if place_other_trees(0, [anchor_nodes]):
+                candidates.append(g_anchor)
+
+    if not candidates:
+        return {'state': 'not_repeated', 'candidates': ()}
+    state = 'located' if len(candidates) == 1 else 'ambiguous'
+    return {'state': state, 'candidates': tuple(candidates)}

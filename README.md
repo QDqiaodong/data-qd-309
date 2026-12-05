@@ -161,13 +161,67 @@ calibration that yields `inconsistent`. The acceptance suite
 hop (24 legs), verifies order-independent selection and the name-tuple tie-break,
 and times the two 24-candidate diagnoses under the 8-second interaction limit.
 
+## Incident evidence and cross-trace recurrence
+
+`pack_trace(trace, sources, targets, *, budget_bytes)` merges the rows that 1–8
+`Recorder` stores hold for one trace, rejects contradictory sources
+(`source_conflict`: one span id with different content, or a parent cycle),
+drops branches whose parent row is missing, and selects the minimum-size
+ancestor-closed evidence pack that contains at least one exact
+`(service, status)` match for every target.  Multiple sources holding the exact
+same row contribute it only once; a pack may span several trees.  Each line is
+sized with the prescribed compact JSON serialization plus a trailing newline,
+common ancestors are paid for once, and ties resolve first by total byte size
+and then by the lexicographically smallest tuple of sorted span ids.
+
+| `state` | Meaning and fields |
+| --- | --- |
+| `ready` | A budget-feasible minimum pack exists. `rows` is the span-id-sorted tuple of `(span, parent, service, status)` lines and `size` is its exact byte count. |
+| `over_budget` | A complete pack exists but its minimum size exceeds `budget_bytes`. `size` is that exact minimum; `rows == ()`. |
+| `unavailable` | At least one target has no usable matching row. `size is None`; `rows == ()`. |
+| `source_conflict` | The sources disagree or contain a cycle. It takes priority over target availability. `size is None`; `rows == ()`. |
+
+Validation (`ValueError`) covers 1–8 `Recorder` sources, 1–10 distinct targets,
+`budget_bytes` in 0…1048576, service names of 1–64 ASCII
+`[A-Za-z0-9_-]` characters, integer HTTP statuses 100…599, at most 4096 rows per
+source for the trace and at most 4096 distinct merged spans.
+
+`find_recurrence(pattern, anchor, trace, sources)` decides whether a saved
+evidence forest recurs in a later trace and reports which new span plays the
+`anchor`.  The pattern must be 1–64 rows forming an ancestor-closed, acyclic
+forest of at most eight trees that contains the anchor id; shuffled input is
+accepted.  A recurrence is an injective mapping of every pattern span onto a
+different new-trace span with the same service and status, preserving direct
+parent-child adjacency.  Pattern roots may land on roots or deeper spans, but
+distinct pattern trees must occupy distinct, mutually non-ancestor branches; the
+new trace may add extra parents, children and siblings.  An anchor landing is a
+candidate only when *one* mapping embeds the whole pattern (partial embeddings
+are never stitched together).
+
+| `state` | Meaning |
+| --- | --- |
+| `located` | Exactly one distinct new span can be the anchor inside a full embedding; `candidates` holds that span id and the on-call owner can be dispatched directly. |
+| `ambiguous` | More than one distinct anchor span works; all of them are returned, sorted and deduplicated. |
+| `not_repeated` | No mapping embeds the whole pattern in the records supplied. |
+| `source_conflict` | The new-trace sources contradict each other; takes priority over `not_repeated`. |
+
+`candidates` is always a sorted tuple (empty for the last two states).  Only
+patterns that themselves satisfy the 64-row / eight-root limits can be used; a
+larger legal pack must first be reduced to an anchor-containing,
+ancestor-closed subset.  `test_evidence.py` covers real loopback HTTP spans
+split across stores, duplicate and missing-parent rows, shared-vs-independent
+target economics, exact `over_budget` sizing, the 9-target / 96-candidate scale
+case with the stable equal-cost rule, and a 12-leaf pattern against a 24-leaf
+trace, each public call within the 8-second budget.
+
 ## Tests
 
 ```sh
-.venv/bin/python -B -m unittest test_tracing test_timing -v
+.venv/bin/python -B -m unittest test_tracing test_timing test_evidence -v
 ```
 
 `test_tracing.py` covers the original cross-hop propagation, explicit remote
 parent, zero-ID rejection and the SQLite `Recorder.trace` contract;
 `test_timing.py` covers the real loopback timing scenarios and every diagnosis
-state and validation rule.
+state and validation rule; `test_evidence.py` covers evidence selection and
+cross-trace recurrence over loopback and synthetic traces.
