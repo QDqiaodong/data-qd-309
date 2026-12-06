@@ -22,6 +22,11 @@ range reads:
 * :class:`RangeReader` pins an observation-object version with a strong ETag
   from HEAD, coalesces concurrent 1024-byte-block range GETs across handles
   sharing that version, and keeps a bounded verified byte cache.
+* :class:`WorkflowGate` runs bounded nested workflow trees over trusted
+  loopback HTTP with one exclusive application slot per service: a controlled
+  ``call()`` parks the slot so opposite A→B / B→A workflows never deadlock, a
+  real complete 503 drives the declared fallback node, and malformed or
+  truncated transport collapses to a local 502.
 """
 import base64
 import binascii
@@ -33,6 +38,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -2812,3 +2818,565 @@ class RangeReader:
         if len(body) != expected_length:
             return RANGE_UNAVAILABLE, None
         return RANGE_READY, body
+
+
+# ---------------------------------------------------------------------------
+# WorkflowGate: execution quotas and fallback calls over loopback HTTP
+# ---------------------------------------------------------------------------
+
+#: Service identifiers reuse the BatchGateway tenant rule (1-16 chars).
+WORKFLOW_ID_RE = BATCH_ID_RE
+#: Workflow paths reuse the BatchGateway path rule.
+WORKFLOW_PATH_RE = BATCH_PATH_RE
+
+WORKFLOW_MAX_SERVICES = 8
+WORKFLOW_MAX_SUBMISSIONS = 64
+WORKFLOW_MAX_NODES = 8
+WORKFLOW_MAX_DEPTH = 4
+WORKFLOW_HTTP_TIMEOUT = 15
+
+WORKFLOW_NODE_HEADER = 'X-Workflow-Node'
+WORKFLOW_STATE_DISPATCHED = 'dispatched'
+WORKFLOW_STATE_QUEUED = 'queued'
+
+
+class _WorkflowNode:
+    """One planned node: the application that runs on a service's server."""
+
+    __slots__ = ('key', 'service', 'path', 'primary', 'fallback',
+                 'depth', 'token', 'context', 'parent_id', 'started')
+
+    def __init__(self, key, service, path, primary, fallback, depth):
+        self.key = key
+        self.service = service
+        self.path = path
+        # Keys of the declared primary / fallback child nodes, or None.
+        self.primary = primary
+        self.fallback = fallback
+        self.depth = depth
+        self.token = None
+        self.context = None
+        # The span id of the actual initiator of this node, or None for a
+        # workflow root.  The Traceparent wire header cannot itself express a
+        # root, so the real parent is carried here and reattached when the
+        # node's span is recorded.
+        self.parent_id = None
+        self.started = False
+
+
+class _Workflow:
+    """One submitted plan tree plus its terminal bookkeeping."""
+
+    __slots__ = ('workflow_id', 'root', 'nodes', 'parent_header',
+                 'root_context', 'status', 'body', 'done')
+
+    def __init__(self, workflow_id, root, nodes, parent_header, root_context):
+        self.workflow_id = workflow_id
+        self.root = root
+        # node key -> _WorkflowNode
+        self.nodes = nodes
+        self.parent_header = parent_header
+        self.root_context = root_context
+        self.status = None
+        self.body = None
+        self.done = threading.Event()
+
+
+def _validate_workflow_plan(plan):
+    """Validate the nested ``(service, path, primary, fallback)`` tuple tree.
+
+    Returns the list of ``(service, path, primary_index, fallback_index,
+    depth)`` rows in a stable key order.  Raises :class:`ValueError` for any
+    structural, naming, size, depth or service-uniqueness violation.  Nothing
+    performs I/O here, so a rejected submission never sends a request.
+    """
+    if not isinstance(plan, tuple):
+        raise ValueError('plan must be a tuple tree')
+
+    rows = []
+    seen_services = set()
+
+    def visit(node, depth):
+        if (not isinstance(node, tuple) or len(node) != 4
+                or isinstance(node, str)):
+            raise ValueError('each plan node must be a 4-tuple')
+        service, path, primary, fallback = node
+        if not isinstance(service, str) or WORKFLOW_ID_RE.fullmatch(service) is None:
+            raise ValueError('invalid workflow service name')
+        if service in seen_services:
+            raise ValueError(f'service appears more than once in a plan: {service}')
+        if not isinstance(path, str) or WORKFLOW_PATH_RE.fullmatch(path) is None:
+            raise ValueError('invalid workflow path')
+        if fallback is not None and primary is None:
+            raise ValueError('a fallback node requires a primary node')
+        if depth > WORKFLOW_MAX_DEPTH:
+            raise ValueError('plan depth exceeds 4')
+        seen_services.add(service)
+        index = len(rows)
+        rows.append([service, path, None, None, depth])
+        if primary is not None:
+            child_index = visit(primary, depth + 1)
+            rows[index][2] = child_index
+        if fallback is not None:
+            child_index = visit(fallback, depth + 1)
+            rows[index][3] = child_index
+        return index
+
+    visit(plan, 1)
+    if len(rows) > WORKFLOW_MAX_NODES:
+        raise ValueError('a plan contains at most 8 nodes')
+    if len(seen_services) > WORKFLOW_MAX_SERVICES:
+        raise ValueError('a gate accepts at most 8 services')
+    return rows
+
+
+class WorkflowGate:
+    """Submit bounded workflow trees over trusted loopback HTTP.
+
+    Every service runs at most one of the gate's applications at a time.
+    A node application pauses its service slot while it is blocked inside the
+    controlled :func:`call` supplied by the handler, so two opposite
+    workflows (A→B and B→A) can both make progress; ordinary application
+    blocking keeps the slot occupied.  When an application finishes its slot
+    is released immediately, even if its HTTP response is still being held.
+
+    The class is thread-safe; workflow execution runs on the service
+    servers' request threads plus one short-lived root driver per submission.
+    """
+
+    def __init__(self, recorder):
+        if not isinstance(recorder, Recorder):
+            raise ValueError('recorder must be a Recorder instance')
+        self._recorder = recorder
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        # service -> loopback port
+        self._ports = {}
+        # workflow id -> _Workflow
+        self._workflows = {}
+        # single-use node token -> (workflow id, node key)
+        self._tokens = {}
+        self._next_workflow_id = 1
+        # Per-service exclusive quota bookkeeping.
+        # ``_holder[service]`` is the token actively running an application, or
+        # None when the slot is free.  A token parked inside a controlled
+        # call() stays logically active (in ``_paused``) so the slot is not
+        # treated as free even though ``_holder`` is briefly unset.
+        self._holder = {}       # service -> token currently holding the slot
+        self._active = {}       # service -> token owning the slot (held or paused)
+        self._waiting = {}      # service -> deque[token] (FIFO)
+        self._paused = set()    # tokens parked inside a controlled call()
+
+    # -- registration and server class -----------------------------------
+
+    def register(self, service, port):
+        """Register the loopback ``port`` that serves ``service``."""
+        if not isinstance(service, str) or WORKFLOW_ID_RE.fullmatch(service) is None:
+            raise ValueError('invalid workflow service name')
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 1 <= port <= 65535:
+            raise ValueError('port must be an integer in 1..65535')
+        with self._lock:
+            if service in self._ports:
+                raise ValueError(f'duplicate service registration: {service}')
+            if len(self._ports) >= WORKFLOW_MAX_SERVICES:
+                raise ValueError('a gate accepts at most 8 services')
+            self._ports[service] = port
+            self._waiting[service] = deque()
+            self._holder[service] = None
+            self._active[service] = None
+
+    def handler(self, service, application):
+        """Return a request-handler class bound to one service.
+
+        The returned class is directly usable with
+        :class:`http.server.ThreadingHTTPServer`.  It enforces the service
+        execution slot, runs ``application(path, context, call)`` exactly
+        once per planned node, records the real application status in the
+        :class:`Recorder` and frames a compliant loopback response.
+        """
+        if not isinstance(service, str) or WORKFLOW_ID_RE.fullmatch(service) is None:
+            raise ValueError('invalid workflow service name')
+        if not callable(application):
+            raise ValueError('application must be callable')
+
+        gate = self
+        recorder = self._recorder
+
+        class WorkflowService(BaseHTTPRequestHandler):
+            # Exposed for loopback test doubles that subclass the handler to
+            # hold a response after the application has released its slot.
+            service_name = service
+
+            def do_GET(self_inner):
+                token_values = self_inner.headers.get_all(WORKFLOW_NODE_HEADER, [])
+                if len(token_values) != 1:
+                    self_inner.send_error(400, 'missing workflow node token')
+                    return
+                token = token_values[0]
+                with gate._lock:
+                    target = gate._tokens.get(token)
+                    if target is None:
+                        self_inner.send_error(400, 'unknown workflow node token')
+                        return
+                    workflow_id, node_key = target
+                    workflow = gate._workflows.get(workflow_id)
+                    if workflow is None:
+                        self_inner.send_error(400, 'unknown workflow')
+                        return
+                    node = workflow.nodes.get(node_key)
+                    if node is None or node.service != service:
+                        self_inner.send_error(400, 'node does not belong to service')
+                        return
+                    if node.started:
+                        # A planned application runs at most once.
+                        self_inner.send_error(400, 'node already started')
+                        return
+                    node.started = True
+                    # The token is single-use; consume it before dispatch.
+                    del gate._tokens[token]
+
+                trace_values = self_inner.headers.get_all('traceparent', [])
+                try:
+                    if len(trace_values) > 1:
+                        raise ValueError('duplicate traceparent')
+                    parsed = Context.incoming(
+                        trace_values[0] if trace_values else None)
+                except ValueError:
+                    self_inner.send_error(400, 'invalid traceparent')
+                    return
+                # The wire header cannot express a root span: the incoming
+                # parser treats the prior span id as the parent.  Reattach the
+                # node's real initiator (None for a workflow root) so the
+                # recorded span has the correct, verifiable parent link.
+                context = Context(parsed.trace, parsed.span,
+                                  node.parent_id, parsed.flags)
+                node.context = context
+
+                # Wait for this service's single execution slot (FIFO).
+                gate._acquire_slot(service, token)
+                call_state = {'used': False}
+                try:
+                    def call():
+                        if call_state['used']:
+                            raise ValueError('call() may be used at most once')
+                        if node.primary is None:
+                            raise ValueError('node declares no primary child')
+                        call_state['used'] = True
+                        return gate._run_call(workflow, node, context)
+
+                    try:
+                        status, body = application(self_inner.path, context, call)
+                    except Exception:
+                        # Unhandled application errors end the node locally.
+                        status, body = 500, b''
+                    status, body = self_inner._validate_application_result(
+                        status, body)
+
+                    recorder.finish(context, service, status)
+                finally:
+                    # The slot is free as soon as the application ends, even
+                    # though the HTTP response may still be held below.
+                    gate._release_slot(service, token)
+
+                # Framing happens after the span commit and slot release, so a
+                # disconnected client cannot hold the service quota or lose
+                # the recorded span.
+                try:
+                    self_inner._frame_response(context, status, body)
+                except (OSError, HTTPException):
+                    pass
+
+            @staticmethod
+            def _validate_application_result(status, body):
+                if isinstance(status, bool) or not isinstance(status, int) \
+                        or not 100 <= status <= 599:
+                    return 500, b''
+                if isinstance(body, str):
+                    body = body.encode('latin-1', 'replace')
+                elif isinstance(body, (bytearray, memoryview)):
+                    body = bytes(body)
+                elif not isinstance(body, bytes):
+                    return 500, b''
+                return status, body
+
+            def _frame_response(self_inner, context, status, body):
+                """Send the response; overridable seam for controlled doubles.
+
+                The span is already committed and the service slot already
+                released when this runs, so a subclass may block here without
+                holding the service quota.
+                """
+                self_inner.send_response(status)
+                self_inner.send_header('Traceparent', context.header())
+                self_inner.send_header('Content-Length', str(len(body)))
+                self_inner.end_headers()
+                self_inner.wfile.write(body)
+
+            def log_message(self_inner, fmt, *args):
+                pass
+
+        return WorkflowService
+
+    # -- submission -------------------------------------------------------
+
+    def submit(self, plan, parent=None):
+        """Submit one workflow plan without blocking.
+
+        Returns ``(id, state)`` where ``state`` is ``'dispatched'`` when the
+        root already holds its service slot and ``'queued'`` otherwise.
+        Invalid arguments raise :class:`ValueError` before any request is
+        sent.
+        """
+        rows = _validate_workflow_plan(plan)
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError('parent must be a Traceparent string or None')
+        # Reuses Context.incoming's full Traceparent validation.
+        root_context = Context.incoming(parent)
+
+        with self._lock:
+            if len(self._workflows) >= WORKFLOW_MAX_SUBMISSIONS:
+                raise ValueError('a gate accepts at most 64 workflow submissions')
+            # Every named service must already have a loopback port before the
+            # submission is accepted, so a rejected plan never sends a request.
+            plan_services = {row[0] for row in rows}
+            missing = plan_services - self._ports.keys()
+            if missing:
+                raise ValueError(
+                    f'no registered port for service: {sorted(missing)[0]}')
+
+            nodes = {}
+            for index, (service, path, primary_idx, fallback_idx, depth) in enumerate(rows):
+                node = _WorkflowNode(index, service, path, primary_idx,
+                                     fallback_idx, depth)
+                nodes[index] = node
+            root = nodes[0]
+            root.context = root_context
+            # An explicit upstream Traceparent makes its span the root node's
+            # actual initiator; a fresh root has no parent.
+            root.parent_id = root_context.parent
+            workflow_id = self._next_workflow_id
+            self._next_workflow_id += 1
+            workflow = _Workflow(workflow_id, root, nodes, parent, root_context)
+            self._workflows[workflow_id] = workflow
+
+            # Pre-issue single-use tokens for every node so a stray replay
+            # cannot start an application twice.
+            for node in nodes.values():
+                node.token = self._allocate_token(workflow_id, node.key)
+            for service in self._ports:
+                self._waiting.setdefault(service, deque())
+
+            root_service = root.service
+            if self._active.get(root_service) is None:
+                state = WORKFLOW_STATE_DISPATCHED
+            else:
+                state = WORKFLOW_STATE_QUEUED
+
+        worker = threading.Thread(
+            target=self._drive_root, args=(workflow,), daemon=True)
+        worker.start()
+        return workflow_id, state
+
+    def _allocate_token(self, workflow_id, node_key):
+        token = secrets.token_hex(16)
+        while token in self._tokens:
+            token = secrets.token_hex(16)
+        self._tokens[token] = (workflow_id, node_key)
+        return token
+
+    def _drive_root(self, workflow):
+        """Root driver: perform the root loopback GET and publish the result."""
+        try:
+            status, body = self._http_invoke(
+                workflow, workflow.root, workflow.root_context)
+        except Exception:
+            status, body = 502, b''
+        with self._lock:
+            workflow.status = status
+            workflow.body = body
+            # Reclaim single-use tokens for nodes that never started (for
+            # example an uninvoked fallback after a transport 502).
+            for node in workflow.nodes.values():
+                if not node.started and node.token is not None:
+                    self._tokens.pop(node.token, None)
+                    node.token = None
+            workflow.done.set()
+            self._cond.notify_all()
+
+    # -- per-service exclusive slot bookkeeping --------------------------
+    #
+    # A token that runs an application on a service goes through three
+    # phases while keeping logical ownership of the service slot:
+    #
+    #   running  -> held in ``_holder``; ordinary blocking keeps the slot.
+    #   paused   -> inside a controlled call(); removed from ``_holder`` so
+    #               another workflow may use the service, but remembered in
+    #               ``_active`` so it keeps ownership and its FIFO place.
+    #   running  -> re-acquired in ``_resume_slot`` after the child returns.
+    #
+    # The slot is fully free only when both ``_holder`` and ``_active`` are
+    # clear, which is exactly what a new submission tests for its
+    # dispatched/queued decision.
+
+    def _acquire_slot(self, service, token):
+        """Block until ``token`` exclusively owns the runnable slot (FIFO)."""
+        with self._cond:
+            queue = self._waiting.setdefault(service, deque())
+            if token not in queue:
+                queue.append(token)
+            # Only the running holder blocks acquisition; a paused owner has
+            # yielded the runnable slot on purpose so the head waiter can run.
+            while self._holder.get(service) is not None or queue[0] != token:
+                self._cond.wait()
+            queue.popleft()
+            self._holder[service] = token
+            self._active[service] = token
+
+    def _release_slot(self, service, token):
+        """Fully release ownership when the application ends."""
+        with self._cond:
+            if self._active.get(service) == token:
+                self._active[service] = None
+            if self._holder.get(service) == token:
+                self._holder[service] = None
+            queue = self._waiting.get(service)
+            if queue is not None:
+                try:
+                    queue.remove(token)
+                except ValueError:
+                    pass
+            self._paused.discard(token)
+            self._cond.notify_all()
+
+    def _pause_slot(self, service, token):
+        """Park the holder inside a controlled call() and yield the slot.
+
+        Logical ownership (``_active`` / ``_paused``) is retained so the
+        paused workflow keeps its place and a fresh submission is reported as
+        ``queued``, while the runnable holder is cleared for another workflow.
+        """
+        with self._cond:
+            if self._holder.get(service) != token:
+                return
+            self._holder[service] = None
+            self._paused.add(token)
+            self._cond.notify_all()
+
+    def _resume_slot(self, service, token):
+        """Re-acquire the runnable slot (FIFO) after a controlled call()."""
+        with self._cond:
+            # If the outer application already ended and fully released the
+            # slot (for example after an unexpected error), do not reclaim it.
+            if self._active.get(service) != token:
+                self._paused.discard(token)
+                return
+            self._paused.discard(token)
+            queue = self._waiting.setdefault(service, deque())
+            if token not in queue:
+                queue.append(token)
+            while self._holder.get(service) is not None \
+                    or queue[0] != token:
+                self._cond.wait()
+            queue.popleft()
+            self._holder[service] = token
+            self._active[service] = token
+
+    # -- controlled application call() ------------------------------------
+
+    def _run_call(self, workflow, parent_node, parent_context):
+        """Execute a node's declared primary, then fallback on a real 503.
+
+        Runs inside the parent application's server thread.  The parent's
+        service slot is parked for the duration so opposite workflows can
+        advance, then re-acquired (FIFO) before control returns.
+        """
+        service = parent_node.service
+        token = parent_node.token
+        try:
+            self._pause_slot(service, token)
+            primary = workflow.nodes[parent_node.primary]
+            status, body = self._invoke_child(workflow, primary, parent_context)
+            if status == 503 and parent_node.fallback is not None:
+                fallback = workflow.nodes[parent_node.fallback]
+                status, body = self._invoke_child(
+                    workflow, fallback, parent_context)
+            return status, body
+        finally:
+            self._resume_slot(service, token)
+
+    def _invoke_child(self, workflow, node, parent_context):
+        """Build the child's propagated context and perform its GET."""
+        context = Context.incoming(parent_context.header())
+        node.context = context
+        # The actual initiator is the parent application's running span.
+        node.parent_id = parent_context.span
+        return self._http_invoke(workflow, node, context)
+
+    # -- loopback HTTP transport ------------------------------------------
+
+    def _http_invoke(self, workflow, node, context):
+        """Perform one planned GET and enforce the wire contract.
+
+        Returns the adopted ``(status, body)``.  A disconnect, an invalid or
+        missing unique decimal ``Content-Length``, an oversized body or a
+        truncated body all collapse to a local ``(502, b'')`` which never
+        triggers a fallback.
+        """
+        with self._lock:
+            port = self._ports.get(node.service)
+            token = node.token
+        if port is None or token is None:
+            return 502, b''
+
+        conn = HTTPConnection('127.0.0.1', port, timeout=WORKFLOW_HTTP_TIMEOUT)
+        try:
+            conn.request('GET', node.path, headers={
+                'Traceparent': context.header(),
+                WORKFLOW_NODE_HEADER: token,
+            })
+            response = conn.getresponse()
+            status = response.status
+            length_values = response.headers.get_all('Content-Length') or []
+            if len(length_values) != 1:
+                return 502, b''
+            length_text = length_values[0].strip()
+            if not length_text.isascii() or not length_text.isdigit():
+                return 502, b''
+            declared = int(length_text)
+            if declared > MAX_BODY:
+                return 502, b''
+            # One byte beyond the cap also exposes an oversized body.
+            body = response.read(declared + 1)
+            if len(body) != declared:
+                # Truncated (short read / disconnect) or overlong body.
+                return 502, b''
+            return status, body
+        except (OSError, HTTPException):
+            return 502, b''
+        finally:
+            conn.close()
+
+    # -- result reading ---------------------------------------------------
+
+    def result(self, workflow_id):
+        """Return ``(status, body, traceparent)`` for a terminal workflow.
+
+        Returns ``None`` while the workflow is still running.  An unknown id
+        raises :class:`ValueError`.
+        """
+        if isinstance(workflow_id, bool) or not isinstance(workflow_id, int):
+            raise ValueError('unknown workflow id')
+        with self._lock:
+            workflow = self._workflows.get(workflow_id)
+            if workflow is None:
+                raise ValueError('unknown workflow id')
+            if workflow.status is None:
+                return None
+            # The root span id is minted when the request reaches its server;
+            # use that recorded context so the returned traceparent names the
+            # actual root span committed in the recorder.
+            root_context = workflow.root.context or workflow.root_context
+            return workflow.status, workflow.body, (
+                None if workflow.status == 502
+                else root_context.header())

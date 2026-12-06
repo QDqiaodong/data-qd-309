@@ -378,10 +378,72 @@ Contract highlights:
   assembly buffers). Fully cached reads issue no GET and keep working on old
   handles.
 
+## Workflow execution quotas and fallback calls with `WorkflowGate`
+
+`WorkflowGate(recorder)` runs bounded nested workflow trees over trusted
+loopback HTTP while granting each service a single exclusive application
+slot.  Two read-only workflows can travel in opposite directions (A→B and
+B→A) at once without deadlocking: an application pauses its service slot
+while it is blocked inside the controlled `call()` the handler supplies, but
+keeps the slot during ordinary blocking.
+
+```python
+from tracing import WorkflowGate
+
+gate = WorkflowGate(recorder)
+# gate.handler(...) returns a class usable directly by ThreadingHTTPServer.
+# gate.register(service, port) records that service's loopback port.
+gate.register('A', port_a)
+gate.register('B', port_b)
+gate.register('C', port_c)
+
+# plan = (service, path, primary_node_or_None, fallback_node_or_None)
+plan = ('A', '/a',
+        ('B', '/b', None, None),   # primary child
+        ('C', '/c', None, None))   # fallback child (requires a primary)
+workflow_id, state = gate.submit(plan, parent=None)   # non-blocking
+gate.result(workflow_id)   # None while running, else (status, body, traceparent)
+```
+
+Contract highlights:
+
+* One gate instance manages at most 8 registered services and 64 workflow
+  submissions.  Each plan tree holds at most 8 nodes, references each
+  registered service at most once, and is at most 4 nodes deep.  Service
+  names reuse the `BatchGateway` tenant rule (1–16 ASCII `[A-Za-z0-9_-]`) and
+  paths reuse its path rule (`/` plus 1–32 `[A-Za-z0-9_/-]`).  A fallback
+  node requires a primary; duplicate service registration, over-capacity
+  submission and any invalid plan raise `ValueError` before a request is
+  sent.  `submit` is non-blocking and returns `(id, 'dispatched')` when the
+  root already holds its service slot, otherwise `(id, 'queued')`.
+* Every application has signature `(path, context, call)` and returns
+  `(status, bytes)`.  It may skip its children or call `call()` exactly once
+  to run the declared primary.  The declared fallback runs only when the
+  primary answers a real, fully received, size-legal HTTP **503**; a
+  disconnect, an oversized/truncated body or a malformed `Content-Length`
+  returns a local `(502, b'')` and never triggers the fallback.  Calling
+  twice, or calling from a node without a primary, raises `ValueError` and
+  sends no request.  An unhandled application exception is recorded as
+  `(500, b'')` and ends the node.
+* Responses carry exactly one decimal `Content-Length` whose body matches and
+  never exceeds `MAX_BODY`.  When a child application ends, its service slot
+  is released immediately — even if its HTTP response is still held — so the
+  next workflow needing that service can start.  A workflow with no service
+  in common with a blocked one is never delayed.
+* `result(id)` returns `None` for a pending workflow, `(status, body,
+  traceparent)` for a terminal one and raises `ValueError` for an unknown id.
+  A root that cannot obtain a compliant response ends as `(502, b'', None)`.
+  Every actual application gets exactly one span in `Recorder.trace`
+  recording its real status; unstarted nodes have no span; child spans name
+  the actual initiator as parent; and an executed primary/fallback pair are
+  siblings under the calling node.  Spans are committed before the root
+  terminal state is readable.  The original `handler` and `downstream`
+  usage and results are unchanged.
+
 ## Tests
 
 ```sh
-.venv/bin/python -B -m unittest test_tracing test_timing test_evidence test_batch test_shard -v
+.venv/bin/python -B -m unittest test_tracing test_timing test_evidence test_batch test_shard test_workflow -v
 ```
 
 `test_tracing.py` covers the original cross-hop propagation, explicit remote
@@ -390,4 +452,7 @@ parent, zero-ID rejection and the SQLite `Recorder.trace` contract;
 state and validation rule; `test_evidence.py` covers evidence selection and
 cross-trace recurrence over loopback and synthetic traces; `test_batch.py`
 covers `BatchGateway` planning, attribution, response validation, caps and
-threaded concurrency against real loopback batch backends.
+threaded concurrency against real loopback batch backends; `test_workflow.py`
+covers the opposite-workflow synchronization point, the blocked-service
+quota/fallback ordering, the truncated-503 local 502, caps, validation and
+transport failure modes over real loopback servers.
