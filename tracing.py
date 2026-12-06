@@ -13,6 +13,10 @@ The module has four parts:
 * :func:`diagnose` turns complete evidence into exact per-leg time bounds and a
   minimum-cost investigation group that is guaranteed to catch a leg over the
   threshold under every jointly feasible clock alignment.
+* :class:`ShardedRecorder` stores spans in several SQLite shard files and moves
+  a still-growing trace between shards online while new HTTP spans keep
+  arriving and long-lived paged scan views read a stable, duplicate-free
+  snapshot across the cut-over.
 """
 import base64
 import binascii
@@ -1970,3 +1974,405 @@ class BatchGateway:
                             item.state = BATCH_STATE_TRANSPORT_ERROR
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# ShardedRecorder: online shard migration with uninterrupted paged reads
+# ---------------------------------------------------------------------------
+
+#: Shard names are 1-16 ASCII letters/digits; there are 2-4 distinct shards.
+SHARD_NAME_RE = re.compile(r'[A-Za-z0-9]{1,16}\Z')
+SHARD_MIN_COUNT = 2
+SHARD_MAX_COUNT = 4
+SHARD_MAX_TRACES = 32
+SHARD_MAX_ROWS = 4096
+SHARD_MAX_SCAN_HANDLES = 8
+SHARD_MAX_SCAN_USAGE = 128
+MOVE_MIN_LIMIT = 1
+MOVE_MAX_LIMIT = 128
+
+
+class _Scan:
+    """One immutable ``open_scan`` view of a trace, identified by span ids.
+
+    The set of spans is frozen when the handle is opened.  Row *content* is
+    fetched lazily from the anchor shard (or the shared displaced-row stash),
+    so a handle that survives a shard switch keeps the exact same view without
+    ever holding a full private copy of the trace.
+    """
+
+    __slots__ = ('trace', 'span_order', 'position', 'anchor')
+
+    def __init__(self, trace, span_order, anchor):
+        self.trace = trace
+        # span ids in the same order Recorder.trace uses: (service, span).
+        self.span_order = tuple(span_order)
+        self.position = 0
+        # Shard name whose database currently holds the view's rows.
+        self.anchor = anchor
+
+
+class ShardedRecorder:
+    """Span recorder that spreads traces over several SQLite shard files.
+
+    Every trace starts in the ``default`` shard; :meth:`begin_move` /
+    :meth:`step_move` copy one trace's original spans to another shard in
+    small batches while new spans keep being accepted and long-lived
+    :meth:`open_scan` views page across the switch without losing or
+    duplicating a row.  Each shard file is an ordinary :class:`Recorder`
+    database and can be reopened with :class:`Recorder` for inspection; all
+    external writes go through this class.
+
+    The instance is safe to call from multiple threads; all state changes and
+    the span-identity bookkeeping are serialized by one lock while the SQLite
+    files remain the durable span stores.
+    """
+
+    def __init__(self, shards, *, default):
+        if not isinstance(shards, Mapping):
+            raise ValueError('shards must be a mapping of name to path')
+        if not (SHARD_MIN_COUNT <= len(shards) <= SHARD_MAX_COUNT):
+            raise ValueError('shards must contain 2-4 named databases')
+        names = list(shards)
+        if any(not isinstance(name, str) or SHARD_NAME_RE.fullmatch(name) is None
+               for name in names):
+            raise ValueError('invalid shard name')
+        if len(set(names)) != len(names):
+            raise ValueError('shard names must be distinct')
+        paths = [str(path) for path in shards.values()]
+        if len(set(paths)) != len(paths):
+            raise ValueError('shard paths must be distinct')
+        if not isinstance(default, str) or default not in shards:
+            raise ValueError('default must name one of the shards')
+
+        self._shards = {}
+        for name, path in shards.items():
+            # A plain Recorder creates the standard spans table; it is never
+            # handed out, so all external writes still pass through here.
+            self._shards[name] = Recorder(str(path))
+        self._default = default
+        self._lock = threading.RLock()
+        # trace id -> current owner shard name (created on first finish/move).
+        self._owner = {}
+        # trace id -> set of span ids already accepted (duplicate guard).
+        self._trace_spans = {}
+        # trace id -> {'dest', 'spans', 'copied'} for an in-progress move.
+        self._moves = {}
+        # open handle id -> _Scan
+        self._scans = {}
+        self._next_scan_id = 1
+        # (trace, span) -> full row tuple, shared by every handle that still
+        # needs a row displaced from its anchored shard.
+        self._stash = {}
+
+    # -- helpers ----------------------------------------------------------
+
+    @contextmanager
+    def _connect(self, name):
+        # Mirror Recorder._db: the nested ``with db`` commits on success so
+        # writes cannot silently roll back when the connection closes.
+        with closing(sqlite3.connect(self._shards[name].path, timeout=5)) as db, db:
+            yield db
+
+    @staticmethod
+    def _valid_context(context):
+        if not isinstance(context, Context):
+            raise ValueError('context must be a Context instance')
+        if TRACE_RE.fullmatch(context.trace) is None or int(context.trace, 16) == 0:
+            raise ValueError('invalid trace id')
+        if SPAN_RE.fullmatch(context.span) is None or int(context.span, 16) == 0:
+            raise ValueError('invalid span id')
+        if context.parent is not None and SPAN_RE.fullmatch(context.parent) is None:
+            raise ValueError('invalid parent id')
+        return context.trace, context.span
+
+    def _check_trace(self, trace):
+        if (not isinstance(trace, str) or TRACE_RE.fullmatch(trace) is None
+                or int(trace, 16) == 0):
+            raise ValueError('invalid trace id')
+
+    def _raw_rows(self, name, trace):
+        """All span rows for ``trace`` currently stored in one shard."""
+        with self._connect(name) as db:
+            return tuple(db.execute(
+                'SELECT span,parent,service,status FROM spans WHERE trace=? '
+                'ORDER BY service,span', (trace,)))
+
+    def _fetch_page(self, scan, wanted):
+        """Fetch the rows for ``wanted`` span ids from anchor shard + stash."""
+        if not wanted:
+            return ()
+        placeholders = ','.join('?' for _ in wanted)
+        with self._connect(scan.anchor) as db:
+            rows = tuple(db.execute(
+                f'SELECT span,parent,service,status FROM spans '
+                f'WHERE trace=? AND span IN ({placeholders})',
+                (scan.trace, *wanted)))
+        found = {row[0]: row for row in rows}
+        ordered = []
+        for span in wanted:
+            row = found.get(span)
+            if row is None:
+                row = self._stash.get((scan.trace, span))
+            if row is None:
+                raise RuntimeError('scan row vanished during shard migration')
+            ordered.append(tuple(row))
+        return tuple(ordered)
+
+    # -- recorder surface used by handler() -------------------------------
+
+    def finish(self, context, service, status):
+        """Record one span, routed to the trace's current shard.
+
+        While a migration is in progress new spans go straight to the
+        destination shard, so migration rounds never chase newly added rows.
+        Duplicate ``(trace, span)`` pairs and invalid values raise
+        :class:`ValueError` before any row is written.
+        """
+        trace, span = self._valid_context(context)
+        if not _valid_service(service):
+            raise ValueError('invalid service name')
+        if isinstance(status, bool) or not isinstance(status, int) \
+                or not 100 <= status <= 599:
+            raise ValueError('http status must be an integer 100..599')
+
+        with self._lock:
+            known = trace in self._trace_spans
+            if not known:
+                if len(self._trace_spans) >= SHARD_MAX_TRACES:
+                    raise ValueError('recorder supports at most 32 traces')
+                self._trace_spans[trace] = set()
+                self._owner[trace] = self._default
+            spans = self._trace_spans[trace]
+            if span in spans:
+                raise ValueError(f'duplicate span for trace: {span}')
+            if len(spans) >= SHARD_MAX_ROWS:
+                raise ValueError('a trace accepts at most 4096 spans')
+
+            move = self._moves.get(trace)
+            target = move['dest'] if move is not None else self._owner[trace]
+            with self._connect(target) as db:
+                db.execute('INSERT INTO spans VALUES (?,?,?,?,?)',
+                           (trace, span, context.parent, service, status))
+            spans.add(span)
+
+    def trace(self, trace):
+        """Return every recorded row of ``trace`` in ``(service, span)`` order.
+
+        Reads the current owner and, during a migration, both involved shards,
+        de-duplicating by span id so no span ever appears twice.
+        """
+        self._check_trace(trace)
+        with self._lock:
+            owner = self._owner.get(trace, self._default)
+            move = self._moves.get(trace)
+            names = [owner]
+            if move is not None and move['dest'] != owner:
+                names.append(move['dest'])
+            by_span = {}
+            for name in names:
+                for row in self._raw_rows(name, trace):
+                    by_span.setdefault(row[0], row)
+        return tuple(sorted(by_span.values(), key=lambda row: (row[2], row[0])))
+
+    # -- online migration --------------------------------------------------
+
+    def begin_move(self, trace_id, dest):
+        """Start moving ``trace_id`` to the ``dest`` shard.
+
+        Returns the number of spans the trace has at move start (including
+        zero for an empty trace).  Only those pre-existing spans are ever
+        counted as migration work; spans arriving later route to ``dest``
+        directly.
+        """
+        self._check_trace(trace_id)
+        if not isinstance(dest, str) or dest not in self._shards:
+            raise ValueError('destination must name one of the shards')
+        with self._lock:
+            if trace_id not in self._trace_spans:
+                if len(self._trace_spans) >= SHARD_MAX_TRACES:
+                    raise ValueError('recorder supports at most 32 traces')
+                self._trace_spans[trace_id] = set()
+                self._owner[trace_id] = self._default
+            if trace_id in self._moves:
+                raise ValueError('trace already has a migration in progress')
+            current = self._owner[trace_id]
+            if dest == current:
+                raise ValueError('destination must differ from the current shard')
+            rows = self._raw_rows(current, trace_id)
+            self._moves[trace_id] = {
+                'dest': dest,
+                'spans': rows,
+                'copied': 0,
+            }
+            return len(rows)
+
+    def step_move(self, trace_id, limit):
+        """Copy up to ``limit`` pre-existing spans in one migration round.
+
+        Returns ``(copied, remaining, owner)`` where ``remaining`` counts only
+        the spans that existed when :meth:`begin_move` ran and are not yet
+        copied.  The round that copies the last original span performs the
+        cut-over: the new shard then holds every span recorded so far (one row
+        each), the old shard keeps no row for the trace, open scans are
+        re-anchored and the returned ``owner`` is the new shard name.
+        """
+        self._check_trace(trace_id)
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not MOVE_MIN_LIMIT <= limit <= MOVE_MAX_LIMIT:
+            raise ValueError('limit must be an integer in 1..128')
+        with self._lock:
+            move = self._moves.get(trace_id)
+            if move is None:
+                raise ValueError('trace has no migration in progress')
+            source = self._owner[trace_id]
+            dest = move['dest']
+            total = len(move['spans'])
+            start = move['copied']
+            remaining = total - start
+            if remaining == 0:
+                # Empty-trace move: cut over immediately on the first step.
+                batch = ()
+            else:
+                take = min(limit, remaining)
+                batch = move['spans'][start:start + take]
+
+            # The cut-over round is the one that copies the last pre-existing
+            # span (or the first step of an empty-trace move).  On it, handles
+            # are re-anchored to the new shard and read everything there, so
+            # nothing has to be stashed.
+            cut_over = move['copied'] + len(batch) == total
+            stash_needed = set()
+            if not cut_over:
+                batch_spans = {row[0] for row in batch}
+                for scan in self._scans.values():
+                    if scan.trace == trace_id and scan.anchor == source:
+                        stash_needed.update(
+                            span for span in scan.span_order
+                            if span in batch_spans
+                            and (trace_id, span) not in self._stash)
+                if len(self._stash) + len(stash_needed) > SHARD_MAX_SCAN_USAGE:
+                    raise ValueError(
+                        'scan view budget of 128 saved rows would be exceeded')
+
+            if batch:
+                batch_by_span = {row[0]: row for row in batch}
+                with self._connect(dest) as db:
+                    db.executemany(
+                        'INSERT OR IGNORE INTO spans VALUES (?,?,?,?,?)',
+                        tuple((trace_id, row[0], row[1], row[2], row[3])
+                              for row in batch))
+                for span in stash_needed:
+                    self._stash[(trace_id, span)] = batch_by_span[span]
+                with self._connect(source) as db:
+                    placeholders = ','.join('?' for _ in batch)
+                    db.execute(
+                        f'DELETE FROM spans WHERE trace=? '
+                        f'AND span IN ({placeholders})',
+                        (trace_id, *(row[0] for row in batch)))
+                move['copied'] = start + len(batch)
+
+            new_remaining = total - move['copied']
+            if cut_over:
+                self._owner[trace_id] = dest
+                del self._moves[trace_id]
+                # Every view now reads the destination shard directly; any
+                # stash entries for this trace were only needed before this.
+                for key in [key for key in self._stash if key[0] == trace_id]:
+                    del self._stash[key]
+                for scan in self._scans.values():
+                    if scan.trace == trace_id and scan.anchor == source:
+                        scan.anchor = dest
+                owner = dest
+            else:
+                owner = source
+            return len(batch), new_remaining, owner
+
+    # -- stable paged views ------------------------------------------------
+
+    def open_scan(self, trace_id):
+        """Open a view of the rows currently recorded for ``trace_id``.
+
+        The span set is frozen at open time; later writes and migrations are
+        invisible to the handle.  At most eight handles may be open at once.
+        """
+        self._check_trace(trace_id)
+        with self._lock:
+            if len(self._scans) >= SHARD_MAX_SCAN_HANDLES:
+                raise ValueError('at most 8 scan handles may be open at once')
+            rows = self.trace(trace_id)
+            span_order = tuple(row[0] for row in rows)
+            move = self._moves.get(trace_id)
+            if move is not None:
+                # A view opened mid-migration anchors on the old shard; rows
+                # already copied out of it are displaced into the stash.
+                anchor = self._owner[trace_id]
+                present = {row[0] for row in self._raw_rows(anchor, trace_id)}
+                missing = tuple(row for row in rows if row[0] not in present)
+                extra = [key for key in ((trace_id, row[0]) for row in missing)
+                         if key not in self._stash]
+                if len(self._stash) + len(extra) > SHARD_MAX_SCAN_USAGE:
+                    raise ValueError(
+                        'scan view budget of 128 saved rows would be exceeded')
+                for row in missing:
+                    self._stash.setdefault((trace_id, row[0]), tuple(row))
+            else:
+                anchor = self._owner.get(trace_id, self._default)
+            handle = self._next_scan_id
+            self._next_scan_id += 1
+            self._scans[handle] = _Scan(trace_id, span_order, anchor)
+            return handle
+
+    def read_scan(self, handle, limit):
+        """Return the next ``limit`` rows of one open scan view.
+
+        Rows keep the exact ordering of :meth:`trace`; the empty tuple marks
+        the end of the view.  Pages remain exact across a shard switch because
+        the handle is re-anchored and displaced rows are shared in the stash.
+        """
+        if isinstance(handle, bool) or not isinstance(handle, int):
+            raise ValueError('invalid scan handle')
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not MOVE_MIN_LIMIT <= limit <= MOVE_MAX_LIMIT:
+            raise ValueError('limit must be an integer in 1..128')
+        with self._lock:
+            scan = self._scans.get(handle)
+            if scan is None:
+                raise ValueError('invalid or closed scan handle')
+            start = scan.position
+            if start >= len(scan.span_order):
+                return ()
+            end = min(start + limit, len(scan.span_order))
+            wanted = scan.span_order[start:end]
+            page = self._fetch_page(scan, wanted)
+            scan.position = end
+            return page
+
+    def close_scan(self, handle):
+        """Close a scan handle and release stash rows no longer needed."""
+        if isinstance(handle, bool) or not isinstance(handle, int):
+            raise ValueError('invalid scan handle')
+        with self._lock:
+            scan = self._scans.pop(handle, None)
+            if scan is None:
+                raise ValueError('invalid or closed scan handle')
+            # A stashed row stays live while any remaining open handle's
+            # frozen view still contains it; ignoring anchors only ever keeps
+            # an entry a little longer, never frees one too early.
+            referenced = set()
+            for other in self._scans.values():
+                referenced.update(
+                    (other.trace, span) for span in other.span_order)
+            for key in [key for key in self._stash
+                        if key[0] == scan.trace and key not in referenced]:
+                del self._stash[key]
+
+    def scan_usage(self):
+        """Number of full span rows additionally saved for open handles.
+
+        Every displaced row is held in one shared stash entry regardless of
+        how many handles need it, and rows still present in an original shard
+        are never counted.  The total never exceeds 128.
+        """
+        with self._lock:
+            return len(self._stash)

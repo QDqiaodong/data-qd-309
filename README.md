@@ -286,10 +286,57 @@ Contract highlights:
   attribution, duplicate-id/partial-response handling and the blocked-round
   overlap) plus validation, caps, failure modes and parallel-flush races.
 
+## Online shard migration with uninterrupted paged reads
+
+`ShardedRecorder(shards, *, default)` presents the same `finish(context,
+service, status)` / `trace(trace)` surface as `Recorder` but spreads traces
+over 2–4 distinct SQLite shard files (each still openable with a plain
+`Recorder` for inspection). Every trace starts in the `default` shard; an
+instance accepts at most 32 traces and 4096 spans per trace. It can be passed
+straight to `handler`.
+
+```python
+from tracing import ShardedRecorder
+
+recorder = ShardedRecorder({'old': 'spans-old.db', 'new': 'spans-new.db'},
+                           default='old')
+original_count = recorder.begin_move(trace_id, 'new')
+while True:
+    copied, remaining, owner = recorder.step_move(trace_id, 128)
+    if remaining == 0:
+        break  # the last round returns the new owner and cuts over
+```
+
+* `begin_move(trace_id, dest)` returns the number of spans present when the
+  move starts (an empty trace may be moved). The destination must differ from
+  the current shard and only one migration per trace may run at once; other
+  cases raise `ValueError`. Only those pre-existing spans count as migration
+  work — spans recorded during the move route straight to the destination, so
+  new arrivals never delay the cut-over and never inflate `remaining`.
+* `step_move(trace_id, limit)` (limit 1–128) returns
+  `(copied, remaining, owner)`, using the full limit whenever enough original
+  rows remain. The final round makes the destination contain every span
+  recorded so far (one row each) and leaves no row for the trace in the old
+  shard; earlier rounds report the old owner. `finish` keeps accepting spans
+  throughout.
+* `open_scan(trace_id)` freezes a view of the rows present at open time and
+  returns a handle (at most eight open at once). `read_scan(handle, limit)`
+  pages the original row tuples in the same `(service, span)` order as
+  `trace`, returning an empty tuple at the end; pages never lose or duplicate
+  a row even when they cross a shard switch. `close_scan(handle)` releases
+  the handle; invalid or closed handles raise `ValueError`.
+* Displaced rows that open views still need are held in one shared copy and
+  counted by `scan_usage()`; rows still inside an original shard are never
+  counted and the shared total is capped at 128 full rows (an operation that
+  would exceed it raises `ValueError` without changing any row).
+* Duplicate `(trace, span)` pairs and invalid trace/span/parent IDs, service
+  names or HTTP statuses raise `ValueError` before anything is written. All
+  methods are safe to call across threads for the lifetime of the instance.
+
 ## Tests
 
 ```sh
-.venv/bin/python -B -m unittest test_tracing test_timing test_evidence test_batch -v
+.venv/bin/python -B -m unittest test_tracing test_timing test_evidence test_batch test_shard -v
 ```
 
 `test_tracing.py` covers the original cross-hop propagation, explicit remote
