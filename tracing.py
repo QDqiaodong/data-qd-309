@@ -1,6 +1,8 @@
 """Carry trace context across HTTP hops, collect cross-host timing and diagnose.
 
-The module has four parts:
+The module provides trace propagation/ledger, batch coalescing, timing
+evidence and diagnosis, shard migration/views, and version-pinned parallel
+range reads:
 
 * :class:`Context` / :class:`Recorder` / :func:`handler` / :func:`downstream`
   keep the existing Traceparent propagation and SQLite span ledger.
@@ -17,6 +19,9 @@ The module has four parts:
   a still-growing trace between shards online while new HTTP spans keep
   arriving and long-lived paged scan views read a stable, duplicate-free
   snapshot across the cut-over.
+* :class:`RangeReader` pins an observation-object version with a strong ETag
+  from HEAD, coalesces concurrent 1024-byte-block range GETs across handles
+  sharing that version, and keeps a bounded verified byte cache.
 """
 import base64
 import binascii
@@ -2376,3 +2381,434 @@ class ShardedRecorder:
         """
         with self._lock:
             return len(self._stash)
+
+
+# ---------------------------------------------------------------------------
+# RangeReader: version-pinned, coalesced byte-range observation reads
+# ---------------------------------------------------------------------------
+
+#: A range path is one leading slash followed by at most 63 allowed chars,
+#: giving the prescribed total length of 1..64 ASCII characters.
+RANGE_PATH_RE = re.compile(r'\A/[A-Za-z0-9_/\-]{0,63}\Z')
+RANGE_DECIMAL_RE = re.compile(r'\A[0-9]+\Z')
+RANGE_CONTENT_RANGE_RE = re.compile(r'\Abytes ([0-9]+)-([0-9]+)/([0-9]+)\Z')
+
+RANGE_BLOCK_SIZE = 1024
+RANGE_MAX_READ_LENGTH = 4096
+RANGE_MAX_OPEN_HANDLES = 16
+RANGE_MAX_CONCURRENT_READS = 8
+RANGE_CACHE_LIMIT = 4096
+RANGE_MIN_OBJECT_SIZE = 1
+RANGE_MAX_OBJECT_SIZE = 1048576
+
+RANGE_READY = 'ready'
+RANGE_CHANGED = 'changed'
+RANGE_UNAVAILABLE = 'unavailable'
+
+
+class _RangeHandle:
+    """One version-pinned handle returned by :meth:`RangeReader.open`."""
+
+    __slots__ = ('handle_id', 'key', 'path', 'etag', 'size', 'active_reads')
+
+    def __init__(self, handle_id, path):
+        self.handle_id = handle_id
+        # (path, strong ETag wire value, total object length) identifies the
+        # version whose verified blocks and in-flight ranges are shared.
+        self.key = None
+        self.path = path
+        self.etag = None
+        self.size = None
+        self.active_reads = 0
+
+
+class _RangeFlight:
+    """One 1024-byte-block GET shared by every reader needing its bytes."""
+
+    __slots__ = ('cache_key', 'version_key', 'path', 'etag', 'size',
+                 'start', 'end', 'context', 'done', 'state', 'data')
+
+    def __init__(self, cache_key, version_key, path, etag, size,
+                 start, end, context):
+        self.cache_key = cache_key
+        self.version_key = version_key
+        self.path = path
+        self.etag = etag
+        self.size = size
+        self.start = start
+        # Exclusive end offset of the requested block.
+        self.end = end
+        self.context = context
+        self.done = threading.Event()
+        self.state = None
+        self.data = None
+
+
+class RangeReader:
+    """Read small byte ranges from a trusted loopback HTTP observation store.
+
+    An ``open`` HEAD pins one object version through its strong ETag and
+    ``Content-Length``.  Reads are split on the zero-based 1024-byte block
+    grid.  Identical version keys share verified blocks and in-flight GETs;
+    each physical GET carries the Traceparent of one reader that demanded the
+    block.  The retained verified cache is bounded to 4096 bytes.
+    """
+
+    def __init__(self, host, port):
+        if not isinstance(host, str) or not host:
+            raise ValueError('host must be a non-empty string')
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 1 <= port <= 65535:
+            raise ValueError('port must be an integer in 1..65535')
+        self._host = host
+        self._port = port
+        self._lock = threading.RLock()
+        # handle id -> _RangeHandle
+        self._handles = {}
+        self._next_handle_id = 1
+        self._active_reads = 0
+        # cache key (version key, block start) -> verified block bytes.
+        # Dict insertion order is the LRU order: hits are moved to the end.
+        self._cache = {}
+        self._cache_bytes = 0
+        # cache key -> _RangeFlight for GETs whose response has not settled.
+        self._flights = {}
+
+    # -- validation --------------------------------------------------------
+
+    @staticmethod
+    def _validate_path(path):
+        if not isinstance(path, str) or not 1 <= len(path) <= 64 \
+                or RANGE_PATH_RE.fullmatch(path) is None:
+            raise ValueError('invalid range path')
+
+    @staticmethod
+    def _validate_context(context):
+        # The caller supplies the module's Context value object; its header
+        # is emitted verbatim on every physical HEAD/GET.
+        if not isinstance(context, Context):
+            raise ValueError('context must be a Context instance')
+
+    @staticmethod
+    def _validate_handle(handle):
+        if isinstance(handle, bool) or not isinstance(handle, int):
+            raise ValueError('invalid range handle')
+
+    @staticmethod
+    def _strong_etag(value):
+        # A strong validator is a quoted entity-tag; the weak form starts
+        # with ``W/`` and therefore does not begin with a quote.
+        return (isinstance(value, str) and len(value) >= 2
+                and value[0] == '"' and value[-1] == '"'
+                and not value.startswith('W/'))
+
+    # -- opening and closing ----------------------------------------------
+
+    def open(self, path, context):
+        """Pin the current object version with one validated HEAD.
+
+        Returns an opaque integer handle.  Any absence of a valid HTTP 200,
+        Content-Length in 1..1048576 or quoted strong ETag raises OSError.
+        """
+        self._validate_path(path)
+        self._validate_context(context)
+
+        with self._lock:
+            if len(self._handles) >= RANGE_MAX_OPEN_HANDLES:
+                raise ValueError('at most 16 range handles may be open')
+            handle_id = self._next_handle_id
+            self._next_handle_id += 1
+            # Reserve the slot before network I/O so concurrent opens cannot
+            # exceed the handle cap.  The id is not visible until success.
+            handle = _RangeHandle(handle_id, path)
+            self._handles[handle_id] = handle
+
+        try:
+            etag, size = self._head(path, context)
+        except BaseException:
+            with self._lock:
+                self._handles.pop(handle_id, None)
+            raise
+
+        with self._lock:
+            handle.key = (path, etag, size)
+            handle.etag = etag
+            handle.size = size
+        return handle_id
+
+    def _head(self, path, context):
+        conn = HTTPConnection(self._host, self._port)
+        try:
+            conn.request('HEAD', path,
+                         headers={'Traceparent': context.header()})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise OSError(f'range source HEAD returned status {response.status}')
+
+            length_values = response.headers.get_all('Content-Length') or []
+            if len(length_values) != 1 \
+                    or RANGE_DECIMAL_RE.fullmatch(length_values[0].strip()) is None:
+                raise OSError('range source HEAD has an invalid Content-Length')
+            size = int(length_values[0].strip())
+            if not RANGE_MIN_OBJECT_SIZE <= size <= RANGE_MAX_OBJECT_SIZE:
+                raise OSError('range object size is outside 1..1048576 bytes')
+
+            etag_values = response.headers.get_all('ETag') or []
+            if len(etag_values) != 1:
+                raise OSError('range source HEAD must provide exactly one ETag')
+            etag = etag_values[0].strip()
+            if not self._strong_etag(etag):
+                raise OSError('range source HEAD must provide a quoted strong ETag')
+            return etag, size
+        except OSError:
+            raise
+        except HTTPException as exc:
+            raise OSError('range source HEAD exchange failed') from exc
+        finally:
+            conn.close()
+
+    def close(self, handle):
+        """Close an idle handle.  A handle with an active read is rejected."""
+        self._validate_handle(handle)
+        with self._lock:
+            range_handle = self._handles.get(handle)
+            if range_handle is None:
+                raise ValueError('invalid or closed range handle')
+            if range_handle.active_reads:
+                raise ValueError('cannot close a range handle while reading')
+            del self._handles[handle]
+
+    # -- cached byte accounting --------------------------------------------
+
+    def cache_bytes(self):
+        """Total verified payload bytes currently retained for future reads."""
+        with self._lock:
+            return self._cache_bytes
+
+    # -- reading -----------------------------------------------------------
+
+    def read(self, handle, start, length, context):
+        """Read ``[start, start + length)`` and return ``(state, bytes)``.
+
+        ``state`` is ``'ready'`` on success, ``'changed'`` when the pinned
+        version is rejected by a 412 or an ETag-bearing 206 mismatch, and
+        ``'unavailable'`` for transport or protocol failures.  A call never
+        retries a failed segment and never returns a partial assembly.
+        """
+        self._validate_handle(handle)
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            raise ValueError('start must be a non-negative integer')
+        length = _plain_int(length, 'length', low=1,
+                            high=RANGE_MAX_READ_LENGTH)
+        self._validate_context(context)
+
+        with self._lock:
+            range_handle = self._handles.get(handle)
+            if range_handle is None:
+                raise ValueError('invalid or closed range handle')
+            if range_handle.size is None or range_handle.key is None:
+                raise ValueError('range handle is not initialized')
+            end = start + length
+            if end > range_handle.size:
+                raise ValueError('range exceeds the pinned object end')
+            if self._active_reads >= RANGE_MAX_CONCURRENT_READS:
+                raise ValueError('at most 8 range reads may run concurrently')
+
+            range_handle.active_reads += 1
+            self._active_reads += 1
+
+        try:
+            return self._read_with_handle(range_handle, start, length, context)
+        finally:
+            with self._lock:
+                range_handle.active_reads -= 1
+                self._active_reads -= 1
+
+    def _read_with_handle(self, range_handle, start, length, context):
+        version_key = range_handle.key
+        object_size = range_handle.size
+        requested_end = start + length
+
+        # All 1024-byte grid blocks touched by the requested interval.
+        block_spans = []
+        for block_index in range(start // RANGE_BLOCK_SIZE,
+                                 (requested_end - 1) // RANGE_BLOCK_SIZE + 1):
+            block_start = block_index * RANGE_BLOCK_SIZE
+            block_end = min(block_start + RANGE_BLOCK_SIZE, object_size)
+            block_spans.append((block_start, block_end))
+
+        pieces = {}
+        missing_flights = []
+        owned_flights = []
+
+        with self._lock:
+            for block_start, block_end in block_spans:
+                cache_key = (version_key, block_start)
+                cached = self._cache.get(cache_key)
+                if cached is not None:
+                    # LRU touch: remove and reinsert at the newest end.
+                    del self._cache[cache_key]
+                    self._cache[cache_key] = cached
+                    pieces[block_start] = cached
+                    continue
+
+                flight = self._flights.get(cache_key)
+                if flight is None:
+                    flight = _RangeFlight(
+                        cache_key, version_key, range_handle.path,
+                        range_handle.etag, object_size,
+                        block_start, block_end, context)
+                    self._flights[cache_key] = flight
+                    owned_flights.append(flight)
+                missing_flights.append(flight)
+
+        # Issue every newly required block concurrently.  A reader that finds
+        # a block already in flight only waits on that flight; its own other
+        # gaps have already been started and can reach the source.
+        for flight in owned_flights:
+            worker = threading.Thread(
+                target=self._run_flight, args=(flight,), daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                # Extremely resource-constrained environment: run the segment
+                # inline rather than leaving its flight unresolved.
+                self._run_flight(flight)
+
+        for flight in missing_flights:
+            flight.done.wait()
+
+        for flight in missing_flights:
+            if flight.state == RANGE_READY:
+                pieces[flight.start] = flight.data
+            elif flight.state == RANGE_CHANGED:
+                # A definitive version conflict has priority over a transport
+                # failure on another independent block.
+                return RANGE_CHANGED, None
+
+        if any(flight.state != RANGE_READY for flight in missing_flights):
+            return RANGE_UNAVAILABLE, None
+
+        data = bytearray()
+        for block_start, block_end in block_spans:
+            block = pieces.get(block_start)
+            expected_block_length = block_end - block_start
+            if block is None or len(block) != expected_block_length:
+                # Defensive: every required flight was validated before being
+                # published as ready.
+                return RANGE_UNAVAILABLE, None
+            part_start = max(start, block_start)
+            part_end = min(requested_end, block_end)
+            data.extend(block[part_start - block_start:
+                              part_end - block_start])
+
+        if len(data) != length:
+            return RANGE_UNAVAILABLE, None
+        return RANGE_READY, bytes(data)
+
+    # -- physical GET and validation --------------------------------------
+
+    def _run_flight(self, flight):
+        try:
+            state, data = self._exchange_block(flight)
+        except Exception:
+            # Never leave a coalesced flight waiting if an unexpected error
+            # escapes the exchange/validation layer.
+            state, data = RANGE_UNAVAILABLE, None
+        try:
+            self._finish_flight(flight, state, data)
+        except Exception:
+            # Last-resort release of the in-flight range without caching.
+            with self._lock:
+                self._flights.pop(flight.cache_key, None)
+                flight.state = RANGE_UNAVAILABLE
+                flight.data = None
+            flight.done.set()
+
+    def _finish_flight(self, flight, state, data):
+        with self._lock:
+            if state == RANGE_READY:
+                self._store_verified_block_locked(flight.cache_key, data)
+            # Failure paths never enter the cache.  Remove the active range so
+            # later readers may issue a fresh GET.
+            self._flights.pop(flight.cache_key, None)
+            flight.state = state
+            flight.data = data
+        flight.done.set()
+
+    def _store_verified_block_locked(self, cache_key, data):
+        old = self._cache.pop(cache_key, None)
+        if old is not None:
+            self._cache_bytes -= len(old)
+        self._cache[cache_key] = data
+        self._cache_bytes += len(data)
+        while self._cache_bytes > RANGE_CACHE_LIMIT:
+            evicted_key = next(iter(self._cache))
+            evicted = self._cache.pop(evicted_key)
+            self._cache_bytes -= len(evicted)
+
+    def _exchange_block(self, flight):
+        conn = HTTPConnection(self._host, self._port)
+        try:
+            headers = {
+                'Traceparent': flight.context.header(),
+                'If-Match': flight.etag,
+                'Range': f'bytes={flight.start}-{flight.end - 1}',
+                # The reader only accepts an unencoded representation.
+                'Accept-Encoding': 'identity',
+            }
+            conn.request('GET', flight.path, headers=headers)
+            response = conn.getresponse()
+            return self._validate_range_response(flight, response)
+        except (OSError, HTTPException):
+            return RANGE_UNAVAILABLE, None
+        finally:
+            conn.close()
+
+    def _validate_range_response(self, flight, response):
+        status = response.status
+
+        # A precondition failure means the pinned ETag is no longer current.
+        if status == 412:
+            return RANGE_CHANGED, None
+        if status != 206:
+            return RANGE_UNAVAILABLE, None
+
+        etag_values = response.headers.get_all('ETag') or []
+        if len(etag_values) != 1:
+            return RANGE_UNAVAILABLE, None
+        etag = etag_values[0].strip()
+        if etag != flight.etag:
+            # A present but different validator is the observed version change.
+            return RANGE_CHANGED, None
+
+        range_values = response.headers.get_all('Content-Range') or []
+        if len(range_values) != 1:
+            return RANGE_UNAVAILABLE, None
+        range_match = RANGE_CONTENT_RANGE_RE.fullmatch(
+            range_values[0].strip())
+        if range_match is None:
+            return RANGE_UNAVAILABLE, None
+        range_start, range_end_inclusive, total_size = map(
+            int, range_match.groups())
+        if (range_start, range_end_inclusive, total_size) != (
+                flight.start, flight.end - 1, flight.size):
+            return RANGE_UNAVAILABLE, None
+
+        length_values = response.headers.get_all('Content-Length') or []
+        expected_length = flight.end - flight.start
+        if len(length_values) != 1 \
+                or RANGE_DECIMAL_RE.fullmatch(length_values[0].strip()) is None \
+                or int(length_values[0].strip()) != expected_length:
+            return RANGE_UNAVAILABLE, None
+
+        for encoding in response.headers.get_all('Content-Encoding') or []:
+            if encoding.strip().lower() not in ('', 'identity'):
+                return RANGE_UNAVAILABLE, None
+
+        # The validated Content-Length makes unbounded read enforce the full
+        # body; a truncated body raises IncompleteRead (an HTTPException).
+        body = response.read()
+        if len(body) != expected_length:
+            return RANGE_UNAVAILABLE, None
+        return RANGE_READY, body

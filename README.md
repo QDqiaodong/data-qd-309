@@ -333,6 +333,51 @@ while True:
   names or HTTP statuses raise `ValueError` before anything is written. All
   methods are safe to call across threads for the lifetime of the instance.
 
+## Version-pinned parallel range reads with `RangeReader`
+
+`RangeReader(host, port)` reads small fragments of a large binary observation
+object from a trusted loopback HTTP source using only the standard library.
+
+```python
+from tracing import Context, RangeReader
+
+reader = RangeReader('127.0.0.1', port)
+context = Context('a' * 32, 'b' * 16, None, '01')
+handle = reader.open('/observations/object-1', context)  # integer handle
+state, data = reader.read(handle, 256, 512, context)    # ('ready', bytes)
+reader.close(handle)
+reader.cache_bytes()                                   # retained verified bytes
+```
+
+Contract highlights:
+
+* `path` is a 1–64 character ASCII path beginning with `/` and containing only
+  `[A-Za-z0-9_/-]`. `open` sends exactly one HEAD with the supplied
+  `Traceparent` and accepts only HTTP 200 with one decimal `Content-Length`
+  in `1..1048576` and one quoted, non-weak strong `ETag`; any other validations
+  or transport failure raise `OSError`. Invalid arguments, handles, caps and
+  closing a handle with an active read raise `ValueError`.
+* At most 16 handles are open and at most 8 `read` calls run concurrently.
+  `read` validates a non-empty `length <= 4096` and `start + length` inside the
+  pinned object. It returns `('ready', bytes)`, `('changed', None)` for 412 or
+  a mismatched 206 ETag, and `('unavailable', None)` for network/protocol
+  failures. A call never retries and never returns a partial assembly.
+* Requests use the zero-based 1024-byte block grid and may expand a requested
+  interval to the containing block edge (or the object end). Every actual GET
+  for missing bytes carries the handle's pinned strong `If-Match`, one `Range`
+  and the `Traceparent` of one demanding reader; compressed responses are
+  rejected. A 206 is accepted only when its ETag, `Content-Range` start/end and
+  total length, `Content-Length` and complete body all agree.
+* Handles with the same `(path, ETag, total length)` share verified blocks and
+  active block ranges. Cached or in-flight bytes are never requested twice; a
+  reader waiting on a shared block still issues its other missing blocks. A
+  failed flight is removed so later calls can request it again; failed bodies
+  are not cached. Independently verified blocks are retained in one LRU cache
+  whose total is at most 4096 bytes; `cache_bytes()` counts only that retained
+  payload (not returned bytes, HTTP bodies still being read, or call-local
+  assembly buffers). Fully cached reads issue no GET and keep working on old
+  handles.
+
 ## Tests
 
 ```sh
