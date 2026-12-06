@@ -214,14 +214,88 @@ target economics, exact `over_budget` sizing, the 9-target / 96-candidate scale
 case with the stable equal-cost rule, and a 12-leaf pattern against a 24-leaf
 trace, each public call within the 8-second budget.
 
+## Batching independent requests with `BatchGateway`
+
+`BatchGateway(recorder, host, port, *, clock=None)` coalesces independent
+upstream requests for one tenant into the minimum number of `POST /batch`
+calls to a trusted loopback backend. It is thread-safe; `clock` defaults to
+`time.monotonic_ns` and may return any non-negative, non-decreasing integer
+domain (deadlines are absolute values in that same domain).
+
+```python
+from tracing import BatchGateway
+
+gw = BatchGateway(recorder, '127.0.0.1', backend_port)
+gw.submit('id000001', 'tenant-a', '/p', body_bytes,
+          deadline_ns=time.monotonic_ns() + 60_000_000_000,
+          parent='00-<upstream-trace>-<upstream-span>-01')  # or None
+batch_ids = gw.flush()          # claims queued items, plans and sends the round
+gw.result('id000001')          # dict with state/status/body/traceparent/batch_id
+gw.batch_links(batch_ids[0])   # {'traceparent': physical header,
+                                #  'members': ((request_id, logical_tp), ...)}
+```
+
+Contract highlights:
+
+* Identifiers (`request_id`, `tenant`) are 1–16 ASCII `[A-Za-z0-9_-]`; `path`
+  is `/` plus 1–32 chars of `[A-Za-z0-9_/-]`; `body` is at most 192 bytes;
+  `deadline_ns` is a non-negative plain integer; `parent` is validated by
+  `Context.incoming`. Invalid arguments or a duplicate id raise `ValueError`
+  and queue nothing. The instance registers at most 256 ids and 8 tenants;
+  each tenant keeps at most 12 not-yet-claimed queued candidates. A legal
+  submission already due (`clock() >= deadline_ns`) is immediately
+  `expired`; a live submission beyond the candidate quota is `rejected_quota`
+  (no downstream call, no quota slot consumed).
+* `cancel(id)` cancels only a queued item not yet claimed by `flush` and
+  returns `True` (also for repeated cancellation of an already cancelled id);
+  unknown ids and all other states return `False`. Cancelling releases the
+  candidate slot immediately.
+* `flush()` atomically claims the items queued at its start, reads the clock
+  once for uniform claim-time expiry, and plans per tenant independently.
+  Every batch holds 1–3 items and the exact compact ASCII serialization
+  `json.dumps(items, ensure_ascii=True, separators=(',', ':')).encode('ascii')`
+  (fields in `request_id, path, body` order, standard Base64 body, members
+  sorted by `request_id`) must be at most 512 bytes. The plan uses the fewest
+  batches; ties resolve to the lexicographically smallest sequence of sorted
+  per-batch id tuples; tenant plans concatenate in ascending tenant name.
+  Concurrent/repeated flushes never send an item twice; items submitted after
+  a claim wait for the next flush. `flush` returns the round's physical batch
+  ids in plan order and waits for the round's HTTP calls to settle.
+* Each batch is sent exactly once with a fresh physical `Traceparent`
+  (the `batch_id` is that physical trace id) and `X-Batch-Tenant`. A non-200
+  status, network/read failure, body over 2048 bytes, non-array JSON,
+  malformed items, unknown or duplicate ids fail the **whole** batch as
+  `transport_error`; the entire response is validated before any member sees a
+  result. A legal array may be shuffled, partial or empty: present items are
+  `done` with their real status/body (including 503), absent members are
+  `missing_result`. One batch's outcome never affects another; the gateway
+  never retries.
+* `result(id)` returns `None` for unknown ids, otherwise
+  `{request_id, tenant, traceparent, state, batch_id, status, body}`;
+  `status`/`body` are non-`None` only for `done`. Sent members keep their
+  `batch_id` through `sent` and the three downstream terminal states.
+* Each physical batch gets exactly one root `batch-http` span in the
+  `Recorder` with the real backend HTTP status (502 when no complete response
+  headers arrived). Each submission gets one `batch-gateway` logical span in
+  its original trace (parent = the upstream span, or a root when
+  `parent=None`) with terminal status `done`-real / 502 for
+  `missing_result` and `transport_error` / 408 `expired` / 499 `cancelled` /
+  429 `rejected_quota`. Terminal spans are committed before their state is
+  observable. `test_batch.py` reproduces the three mandated self-test
+  scenarios (the 162/135/81/54/54/54 two-batch packing with cross-trace
+  attribution, duplicate-id/partial-response handling and the blocked-round
+  overlap) plus validation, caps, failure modes and parallel-flush races.
+
 ## Tests
 
 ```sh
-.venv/bin/python -B -m unittest test_tracing test_timing test_evidence -v
+.venv/bin/python -B -m unittest test_tracing test_timing test_evidence test_batch -v
 ```
 
 `test_tracing.py` covers the original cross-hop propagation, explicit remote
 parent, zero-ID rejection and the SQLite `Recorder.trace` contract;
 `test_timing.py` covers the real loopback timing scenarios and every diagnosis
 state and validation rule; `test_evidence.py` covers evidence selection and
-cross-trace recurrence over loopback and synthetic traces.
+cross-trace recurrence over loopback and synthetic traces; `test_batch.py`
+covers `BatchGateway` planning, attribution, response validation, caps and
+threaded concurrency against real loopback batch backends.

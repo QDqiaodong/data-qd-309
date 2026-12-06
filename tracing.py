@@ -1,9 +1,12 @@
 """Carry trace context across HTTP hops, collect cross-host timing and diagnose.
 
-The module has three parts:
+The module has four parts:
 
 * :class:`Context` / :class:`Recorder` / :func:`handler` / :func:`downstream`
   keep the existing Traceparent propagation and SQLite span ledger.
+* :class:`BatchGateway` coalesces independent per-tenant requests into the
+  minimum number of size-bounded ``POST /batch`` calls while preserving each
+  logical result and its original Traceparent lineage.
 * :class:`Timing` persists per-exchange client and server clock evidence in a
   local SQLite file shared by several :class:`Timing` instances (one clock
   domain per instance).
@@ -11,7 +14,10 @@ The module has three parts:
   minimum-cost investigation group that is guaranteed to catch a leg over the
   threshold under every jointly feasible clock alignment.
 """
+import base64
+import binascii
 import functools
+import itertools
 import json
 import re
 import secrets
@@ -1379,3 +1385,588 @@ def find_recurrence(pattern, anchor, trace, sources):
         return {'state': 'not_repeated', 'candidates': ()}
     state = 'located' if len(candidates) == 1 else 'ambiguous'
     return {'state': state, 'candidates': tuple(candidates)}
+
+
+# ---------------------------------------------------------------------------
+# BatchGateway: coalesce independent requests into optimal POST /batch calls
+# ---------------------------------------------------------------------------
+
+#: request_id / tenant identifier rule (1-16 ASCII letters/digits/_/-).
+BATCH_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,16}\Z')
+#: path: a leading '/' followed by 1-32 path characters.
+BATCH_PATH_RE = re.compile(r'\A/[A-Za-z0-9_/\-]{1,32}\Z')
+
+BATCH_MAX_REGISTERED_IDS = 256
+BATCH_MAX_TENANTS = 8
+BATCH_MAX_CANDIDATES_PER_TENANT = 12
+BATCH_MAX_ITEMS_PER_CALL = 3
+BATCH_BODY_LIMIT = 192
+BATCH_PAYLOAD_LIMIT = 512
+BATCH_RESPONSE_LIMIT = 2048
+
+BATCH_HTTP_SERVICE = 'batch-http'
+BATCH_GATEWAY_SERVICE = 'batch-gateway'
+
+BATCH_STATE_QUEUED = 'queued'
+BATCH_STATE_SENT = 'sent'
+BATCH_STATE_EXPIRED = 'expired'
+BATCH_STATE_REJECTED_QUOTA = 'rejected_quota'
+BATCH_STATE_CANCELLED = 'cancelled'
+BATCH_STATE_DONE = 'done'
+BATCH_STATE_MISSING_RESULT = 'missing_result'
+BATCH_STATE_TRANSPORT_ERROR = 'transport_error'
+
+#: Logical-span status for the local terminal outcomes without an application
+#: status.  ``done`` uses the real item status instead.
+BATCH_LOCAL_STATUS = {
+    BATCH_STATE_EXPIRED: 408,
+    BATCH_STATE_CANCELLED: 499,
+    BATCH_STATE_REJECTED_QUOTA: 429,
+    BATCH_STATE_MISSING_RESULT: 502,
+    BATCH_STATE_TRANSPORT_ERROR: 502,
+}
+
+
+def _batch_identifier(value):
+    return isinstance(value, str) and BATCH_ID_RE.fullmatch(value) is not None
+
+
+class _BatchItem:
+    """One registered logical request and its terminal bookkeeping."""
+
+    __slots__ = ('request_id', 'tenant', 'path', 'body', 'deadline_ns',
+                 'context', 'traceparent', 'state', 'batch_id',
+                 'status', 'result_body')
+
+    def __init__(self, request_id, tenant, path, body, deadline_ns, context):
+        self.request_id = request_id
+        self.tenant = tenant
+        self.path = path
+        self.body = body
+        self.deadline_ns = deadline_ns
+        self.context = context
+        self.traceparent = context.header()
+        self.state = BATCH_STATE_QUEUED
+        self.batch_id = None
+        self.status = None
+        self.result_body = None
+
+
+class _Batch:
+    """One planned (and possibly in-flight) physical POST /batch."""
+
+    __slots__ = ('batch_id', 'context', 'traceparent', 'tenant',
+                 'payload', 'members')
+
+    def __init__(self, batch_id, context, tenant, payload, members):
+        self.batch_id = batch_id
+        self.context = context
+        self.traceparent = context.header()
+        self.tenant = tenant
+        self.payload = payload
+        # Tuple of _BatchItem in ascending request_id order.
+        self.members = members
+
+
+class BatchGateway:
+    """Coalesce submitted requests into minimum, size-bounded batches.
+
+    All public methods are thread-safe.  :meth:`flush` claims the items queued
+    at the start of the call, plans the optimal per-tenant partition, marks the
+    claimed items ``sent`` with their physical batch id, performs every batch
+    HTTP call (concurrently within the round) and only returns once the whole
+    round has reached a terminal state.  Items submitted while a round is in
+    flight are claimed by a later :meth:`flush`.
+    """
+
+    def __init__(self, recorder, host, port, *, clock=None):
+        if not isinstance(recorder, Recorder):
+            raise ValueError('recorder must be a Recorder instance')
+        if not isinstance(host, str) or not host:
+            raise ValueError('host must be a non-empty string')
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 1 <= port <= 65535:
+            raise ValueError('port must be an integer in 1..65535')
+        if clock is None:
+            clock = time.monotonic_ns
+        if not callable(clock):
+            raise ValueError('clock must be callable')
+        self._recorder = recorder
+        self._host = host
+        self._port = port
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._items = {}   # request_id -> _BatchItem (every registered id)
+        self._batches = {}  # batch_id (physical trace id) -> _Batch
+        self._tenants = set()
+
+    # -- validation and serialization ------------------------------------
+
+    def _read_clock(self):
+        value = self._clock()
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError('clock must return a non-negative integer')
+        return value
+
+    @staticmethod
+    def _encode_payload(members):
+        """Exact prescribed wire serialization for one batch's members."""
+        entries = []
+        for item in sorted(members, key=lambda member: member.request_id):
+            encoded_body = base64.b64encode(item.body).decode('ascii')
+            entries.append({
+                'request_id': item.request_id,
+                'path': item.path,
+                'body': encoded_body,
+            })
+        text = json.dumps(entries, ensure_ascii=True, separators=(',', ':'))
+        return text.encode('ascii')
+
+    # -- submission / cancellation / reads -------------------------------
+
+    def submit(self, request_id, tenant, path, body, *, deadline_ns, parent=None):
+        """Register one logical request.
+
+        Returns ``request_id`` on success.  Invalid arguments or a repeated id
+        raise :class:`ValueError` and queue nothing.  A legal but already due
+        registration is recorded as ``expired``; a live registration beyond the
+        per-tenant candidate quota is recorded as ``rejected_quota``.
+        """
+        if not _batch_identifier(request_id):
+            raise ValueError('invalid request_id')
+        if not _batch_identifier(tenant):
+            raise ValueError('invalid tenant')
+        if not isinstance(path, str) or BATCH_PATH_RE.fullmatch(path) is None:
+            raise ValueError('invalid path')
+        if isinstance(body, (bytes, bytearray, memoryview)):
+            body_bytes = bytes(body)
+        else:
+            raise ValueError('body must be a bytes string')
+        if len(body_bytes) > BATCH_BODY_LIMIT:
+            raise ValueError('body exceeds 192 bytes')
+        if isinstance(deadline_ns, bool) or not isinstance(deadline_ns, int) \
+                or deadline_ns < 0:
+            raise ValueError('deadline_ns must be a non-negative integer')
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError('parent must be a Traceparent string or None')
+        # Reuses Context.incoming's Traceparent validation and id rules.
+        context = Context.incoming(parent)
+
+        with self._lock:
+            if request_id in self._items:
+                raise ValueError(f'duplicate request_id: {request_id}')
+            if len(self._items) >= BATCH_MAX_REGISTERED_IDS:
+                raise ValueError('BatchGateway accepts at most 256 registered ids')
+            if tenant not in self._tenants and len(self._tenants) >= BATCH_MAX_TENANTS:
+                raise ValueError('BatchGateway accepts at most 8 tenants')
+
+            # Exactly one clock read per accepted registration; cap/duplicate
+            # rejections above never consume a clock tick.
+            now = self._read_clock()
+            item = _BatchItem(request_id, tenant, path, body_bytes,
+                              deadline_ns, context)
+
+            if now >= deadline_ns:
+                item.state = BATCH_STATE_EXPIRED
+                self._recorder.finish(
+                    context, BATCH_GATEWAY_SERVICE,
+                    BATCH_LOCAL_STATUS[BATCH_STATE_EXPIRED])
+                self._items[request_id] = item
+                self._tenants.add(tenant)
+                return request_id
+
+            queued = sum(
+                1 for other in self._items.values()
+                if other.tenant == tenant
+                and other.state == BATCH_STATE_QUEUED)
+            if queued >= BATCH_MAX_CANDIDATES_PER_TENANT:
+                item.state = BATCH_STATE_REJECTED_QUOTA
+                self._recorder.finish(
+                    context, BATCH_GATEWAY_SERVICE,
+                    BATCH_LOCAL_STATUS[BATCH_STATE_REJECTED_QUOTA])
+                self._items[request_id] = item
+                self._tenants.add(tenant)
+                return request_id
+
+            item.state = BATCH_STATE_QUEUED
+            self._items[request_id] = item
+            self._tenants.add(tenant)
+            return request_id
+
+    def cancel(self, request_id):
+        """Cancel a queued item not yet claimed by :meth:`flush`.
+
+        Returns ``True`` for a successful cancellation and for a repeated
+        cancellation of an already cancelled id; ``False`` for an unknown id
+        or an item in any other state.
+        """
+        with self._lock:
+            item = self._items.get(request_id)
+            if item is None:
+                return False
+            if item.state == BATCH_STATE_CANCELLED:
+                return True
+            if item.state != BATCH_STATE_QUEUED:
+                return False
+            item.state = BATCH_STATE_CANCELLED
+            # The terminal span is committed before the state becomes visible.
+            self._recorder.finish(
+                item.context, BATCH_GATEWAY_SERVICE,
+                BATCH_LOCAL_STATUS[BATCH_STATE_CANCELLED])
+            return True
+
+    def result(self, request_id):
+        """Return the result dictionary for ``request_id`` or ``None``."""
+        with self._lock:
+            item = self._items.get(request_id)
+            if item is None:
+                return None
+            if item.state == BATCH_STATE_DONE:
+                status = item.status
+                body = item.result_body
+            else:
+                status = None
+                body = None
+            return {
+                'request_id': item.request_id,
+                'tenant': item.tenant,
+                'traceparent': item.traceparent,
+                'state': item.state,
+                'batch_id': item.batch_id,
+                'status': status,
+                'body': body,
+            }
+
+    def batch_links(self, batch_id):
+        """Return ``{'traceparent', 'members'}`` for a physical batch.
+
+        ``members`` is the ascending-request_id tuple of
+        ``(request_id, logical traceparent)`` pairs.  ``None`` for an unknown
+        batch.  The link is available as soon as the batch is planned, before
+        its HTTP call is sent.
+        """
+        with self._lock:
+            batch = self._batches.get(batch_id)
+            if batch is None:
+                return None
+            return {
+                'traceparent': batch.traceparent,
+                'members': tuple(
+                    (member.request_id, member.traceparent)
+                    for member in batch.members),
+            }
+
+    # -- optimal planning per tenant -------------------------------------
+
+    def _plan_tenant(self, items):
+        """Plan the optimal batches for one tenant's eligible items.
+
+        ``items`` are sorted by request_id and there are at most 12 candidate
+        items per tenant.  Every legal batch holds 1-3 items and serializes to
+        at most :data:`BATCH_PAYLOAD_LIMIT` bytes.  The plan first minimizes
+        the number of batches and then chooses the lexicographically smallest
+        sequence of ascending id tuples (batches sorted by their id tuple).
+        """
+        n = len(items)
+        legal_payload = {}
+        for mask in range(1, 1 << n):
+            if bin(mask).count('1') > BATCH_MAX_ITEMS_PER_CALL:
+                continue
+            members = [items[i] for i in range(n) if mask & (1 << i)]
+            payload = self._encode_payload(members)
+            if len(payload) <= BATCH_PAYLOAD_LIMIT:
+                legal_payload[mask] = payload
+
+        full_mask = (1 << n) - 1
+
+        @functools.lru_cache(maxsize=None)
+        def minimum_batches(mask):
+            if mask == 0:
+                return 0
+            low_bit = mask & -mask
+            companions = mask ^ low_bit
+            companion_bits = [i for i in range(n) if companions & (1 << i)]
+            best = n + 1
+            choices = [()]
+            for size in (1, 2):
+                choices.extend(itertools.combinations(companion_bits, size))
+            for combo in choices:
+                batch_mask = low_bit
+                for index in combo:
+                    batch_mask |= 1 << index
+                if batch_mask in legal_payload:
+                    candidate = 1 + minimum_batches(mask ^ batch_mask)
+                    if candidate < best:
+                        best = candidate
+            return best
+
+        target = minimum_batches(full_mask)
+        best_key = None
+        best_masks = None
+
+        def enumerate_optimal(mask, chosen):
+            nonlocal best_key, best_masks
+            if len(chosen) > target:
+                return
+            if mask == 0:
+                if len(chosen) != target:
+                    return
+                key = tuple(sorted(
+                    tuple(items[i].request_id
+                          for i in range(n) if batch_mask & (1 << i))
+                    for batch_mask in chosen))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_masks = list(chosen)
+                return
+            # Only partitions that still attain the global minimum count.
+            if len(chosen) + minimum_batches(mask) != target:
+                return
+            low_bit = mask & -mask
+            remaining = mask ^ low_bit
+            companion_bits = [i for i in range(n) if remaining & (1 << i)]
+            choices = [()]
+            for size in (1, 2):
+                choices.extend(itertools.combinations(companion_bits, size))
+            for combo in choices:
+                batch_mask = low_bit
+                for index in combo:
+                    batch_mask |= 1 << index
+                if batch_mask in legal_payload:
+                    enumerate_optimal(mask ^ batch_mask, chosen + [batch_mask])
+
+        enumerate_optimal(full_mask, [])
+        if best_masks is None:  # pragma: no cover - singleton batches always fit
+            raise RuntimeError('failed to plan batches')
+
+        def batch_id_tuple(batch_mask):
+            return tuple(items[i].request_id
+                         for i in range(n) if batch_mask & (1 << i))
+
+        ordered_masks = sorted(best_masks, key=batch_id_tuple)
+        plans = []
+        for batch_mask in ordered_masks:
+            members = tuple(
+                items[i] for i in range(n) if batch_mask & (1 << i))
+            physical = Context.incoming(None)
+            plans.append(_Batch(
+                physical.trace, physical, items[0].tenant,
+                legal_payload[batch_mask], members))
+        return plans
+
+    # -- flush ------------------------------------------------------------
+
+    def flush(self):
+        """Claim and process the currently queued items.
+
+        Returns the physical batch ids of this round in the canonical plan
+        order (tenants ascending by name, then the lexicographically smallest
+        optimal per-tenant batch order).  Items claimed by this call are
+        expired once at the claim clock reading, become ``sent`` and can never
+        be cancelled or re-claimed; items submitted afterwards belong to a
+        later flush.  The call returns after every batch of the round has been
+        answered or failed, so terminal results are readable immediately.
+        """
+        with self._lock:
+            now = self._read_clock()
+            queued = [item for item in self._items.values()
+                      if item.state == BATCH_STATE_QUEUED]
+            if not queued:
+                return ()
+
+            # Atomic claim: the lock is held across classification, planning
+            # and linking, so concurrent cancel/flush cannot touch these
+            # items.  Expiry is judged once, at the claim instant.
+            expired = [item for item in queued if now >= item.deadline_ns]
+            eligible = [item for item in queued if now < item.deadline_ns]
+
+            for item in expired:
+                item.state = BATCH_STATE_EXPIRED
+                self._recorder.finish(
+                    item.context, BATCH_GATEWAY_SERVICE,
+                    BATCH_LOCAL_STATUS[BATCH_STATE_EXPIRED])
+
+            by_tenant = {}
+            for item in eligible:
+                by_tenant.setdefault(item.tenant, []).append(item)
+
+            plan = []
+            for tenant in sorted(by_tenant):
+                group = sorted(by_tenant[tenant],
+                               key=lambda member: member.request_id)
+                plan.extend(self._plan_tenant(group))
+
+            for batch in plan:
+                self._batches[batch.batch_id] = batch
+            for batch in plan:
+                for item in batch.members:
+                    item.batch_id = batch.batch_id
+                    item.state = BATCH_STATE_SENT
+
+        # HTTP calls never hold the gateway lock, so result/submit/cancel keep
+        # working while a batch is blocked.  Batches of one round run
+        # concurrently; the returned order is the canonical plan order.
+        workers = [threading.Thread(target=self._run_batch,
+                                    args=(batch,), daemon=True)
+                   for batch in plan]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        return tuple(batch.batch_id for batch in plan)
+
+    # -- HTTP exchange and response validation ---------------------------
+
+    def _exchange(self, batch):
+        """Perform one POST /batch.
+
+        Returns ``(http_status, raw_body)``; ``http_status`` is ``None`` when
+        no complete response headers were obtained (network failure).  A body
+        read failure after headers keeps the real status and returns
+        ``raw_body is None``.
+        """
+        conn = HTTPConnection(self._host, self._port)
+        try:
+            headers = {
+                'Traceparent': batch.traceparent,
+                'X-Batch-Tenant': batch.tenant,
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(batch.payload)),
+            }
+            conn.request('POST', '/batch', body=batch.payload, headers=headers)
+            response = conn.getresponse()
+            status = response.status
+            try:
+                # One byte beyond the cap lets us detect an oversized body.
+                raw = response.read(BATCH_RESPONSE_LIMIT + 1)
+            except (OSError, HTTPException):
+                return status, None
+            return status, raw
+        except (OSError, HTTPException):
+            return None, None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _parse_response(raw, batch):
+        """Validate the whole batch response before any member sees it.
+
+        Returns ``{request_id: (status, decoded_body)}`` for a fully legal
+        array covering a subset of the batch, or ``None`` for any violation.
+        """
+        if raw is None or len(raw) > BATCH_RESPONSE_LIMIT:
+            return None
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, list):
+            return None
+
+        member_set = {member.request_id for member in batch.members}
+        mapping = {}
+        seen = set()
+        for element in data:
+            if not isinstance(element, dict):
+                return None
+            if set(element.keys()) != {'request_id', 'status', 'body'}:
+                return None
+            request_id = element['request_id']
+            status = element['status']
+            encoded_body = element['body']
+            if not isinstance(request_id, str) or request_id not in member_set:
+                return None
+            if request_id in seen:
+                return None
+            seen.add(request_id)
+            if isinstance(status, bool) or not isinstance(status, int) \
+                    or not 200 <= status <= 599:
+                return None
+            if not isinstance(encoded_body, str):
+                return None
+            try:
+                decoded = base64.b64decode(encoded_body, validate=True)
+            except (binascii.Error, ValueError):
+                return None
+            if len(decoded) > BATCH_BODY_LIMIT:
+                return None
+            mapping[request_id] = (status, decoded)
+        return mapping
+
+    def _record_spans(self, batch, physical_status, member_outcomes):
+        """Commit the physical root span and every logical terminal span."""
+        self._recorder.finish(batch.context, BATCH_HTTP_SERVICE,
+                              physical_status)
+        for item, _state, _status, _body, logical_status in member_outcomes:
+            self._recorder.finish(item.context, BATCH_GATEWAY_SERVICE,
+                                  logical_status)
+
+    def _publish(self, batch, outcomes, physical_status):
+        """Write spans first, then publish all member states atomically."""
+        self._record_spans(batch, physical_status, outcomes)
+        with self._lock:
+            for item, state, status, body, _logical_status in outcomes:
+                item.state = state
+                item.status = status
+                item.result_body = body
+
+    def _fail_batch(self, batch, physical_status):
+        outcomes = [
+            (item, BATCH_STATE_TRANSPORT_ERROR, None, None,
+             BATCH_LOCAL_STATUS[BATCH_STATE_TRANSPORT_ERROR])
+            for item in batch.members
+        ]
+        self._publish(batch, outcomes, physical_status)
+
+    def _run_batch(self, batch):
+        """Worker entry point: one real POST, full validation, publication."""
+        try:
+            http_status, raw = self._exchange(batch)
+            if http_status is None:
+                # No complete response headers -> physical span uses 502.
+                self._fail_batch(batch, 502)
+                return
+            if http_status != 200:
+                # Real backend HTTP status is recorded on the physical span;
+                # every member becomes transport_error.
+                self._fail_batch(batch, http_status)
+                return
+            mapping = self._parse_response(raw, batch)
+            if mapping is None:
+                # Complete 200 headers but an unusable/oversized response.
+                self._fail_batch(batch, 200)
+                return
+
+            outcomes = []
+            for item in batch.members:
+                found = mapping.get(item.request_id)
+                if found is None:
+                    outcomes.append((
+                        item, BATCH_STATE_MISSING_RESULT, None, None,
+                        BATCH_LOCAL_STATUS[BATCH_STATE_MISSING_RESULT]))
+                else:
+                    status, body = found
+                    outcomes.append((
+                        item, BATCH_STATE_DONE, status, body, status))
+            self._publish(batch, outcomes, 200)
+        except Exception:
+            # Defensive last resort: a batch must never leave members stuck
+            # in ``sent``.  Use idempotent span writes in case publication
+            # partially committed.
+            try:
+                with self._recorder._db() as db:
+                    db.execute(
+                        'INSERT OR IGNORE INTO spans VALUES (?,?,?,?,?)',
+                        (batch.context.trace, batch.context.span,
+                         batch.context.parent, BATCH_HTTP_SERVICE, 502))
+                    for item in batch.members:
+                        db.execute(
+                            'INSERT OR IGNORE INTO spans VALUES (?,?,?,?,?)',
+                            (item.context.trace, item.context.span,
+                             item.context.parent, BATCH_GATEWAY_SERVICE, 502))
+                with self._lock:
+                    for item in batch.members:
+                        if item.state == BATCH_STATE_SENT:
+                            item.state = BATCH_STATE_TRANSPORT_ERROR
+            except Exception:
+                pass
